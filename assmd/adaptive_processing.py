@@ -7,7 +7,9 @@ Created on Thu Mar 27 10:44:02 2025
 """
 
 import os
+import gc
 import shutil
+import time
 import logging
 import glob
 import pickle
@@ -15,6 +17,7 @@ import numpy as np
 import deeptime as dt
 import pytraj as pt
 from typing import List, Dict, Tuple
+import subprocess
 
 from assmd import file_structure as fs
 from assmd import config as conf
@@ -106,11 +109,11 @@ def verify_trajectory(
     """
     try:
         # Attempt to load trajectory
-        traj = pt.load(traj_path, top=top_path)
+        traj = pt.load(traj_path, top=top_path, stride=10)
 
         # Check number of frames
         n_frames = traj.n_frames
-        if n_frames != expected_frames:
+        if n_frames != expected_frames/10:
             return False, f"Expected {expected_frames} frames, found {n_frames}"
 
         # Basic sanity checks
@@ -173,18 +176,22 @@ def validate_simulation_directories(
             continue
 
         # register found files
-        workspace.add_file(
-            files[0]["log"],
-            tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"],
-        )
-        workspace.add_file(
-            files[0]["traj"],
-            tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"],
-        )
-        workspace.add_file(
-            files[0]["coords"],
-            tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"],
-        )
+        # not do that if they exists in registry due to restart
+        if not workspace.get_files_by_tags([f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"]):
+            workspace.add_file(
+                files[0]["log"],
+                tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"],
+            )
+        if not workspace.get_files_by_tags([f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"]):
+            workspace.add_file(
+                files[0]["traj"],
+                tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"],
+            )
+        if not workspace.get_files_by_tags([f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"]):
+            workspace.add_file(
+                files[0]["coords"],
+                tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"],
+            )
 
         # Check trajectory
         traj_success, traj_error = verify_trajectory(
@@ -426,12 +433,13 @@ def processSimulations(
         )
         print(topo)
         print(crds)
-        traj = pt.load(crds.abs_path, top=topo.abs_path)
+        traj = pt.load(crds.abs_path, top=topo.abs_path, stride=10)
         # project trajectory
         projected_traj = projectTrajectory(traj)
         protein_dih_projection = proteinProjection(traj)
 
         del traj
+        gc.collect()
         # save timeseries
         run_dir = workspace.get_files(
             workspace.get_files_by_tags([f"run_dir_epoch_{epoch_num}", f"run_seed_{i}"])
@@ -447,11 +455,13 @@ def processSimulations(
             arr_path,
             tags=[f"seed_{i}", f"run_epoch_{epoch_num}", "dihedral_projection"],
         )
-
+        time.sleep(1)
+        del projected_traj
+        del protein_dih_projection
+        gc.collect()
     logger.info(f"Success in projection of epoch {epoch_num} trajectories")
     # load all projections and also dihedral projection
     featurized_trajs = []
-    dihedral_trajs = {}
     for e in range(1, epoch_num + 1):
         for i in range(config.general.num_seeds):
             arr_path = workspace.get_files(
@@ -464,13 +474,6 @@ def processSimulations(
                 workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])
             ).abs_path
             featurized_trajs.append((parent_dir, array))
-            arr_path = workspace.get_files(
-                workspace.get_files_by_tags(
-                    [f"seed_{i}", f"run_epoch_{e}", "dihedral_projection"]
-                )
-            )
-            array = np.load(arr_path.abs_path)
-            dihedral_trajs[parent_dir] = array
     logger.info(f"Loaded {len(featurized_trajs)} timeseries for model construction")
 
     if config.ligand_model.do_tica:
@@ -482,7 +485,9 @@ def processSimulations(
         logger.info(
             f"tICA with lagtime {config.ligand_model.ticalag} and {np.shape(processed_trajs[0][1])[1]} dims explained 95% variance"
         )
-
+    del featurized_trajs
+    gc.collect()
+    
     # microstate clustering with kmeansminibatch
     concatenated_trajs = np.concatenate([x[1] for x in processed_trajs])
     if config.ligand_model.num_micro == -1:
@@ -501,7 +506,8 @@ def processSimulations(
         fpos = lastpos + len(traj[1])
         microstate_trajs.append((traj[0], concatenated_microstates[lastpos:fpos]))
         lastpos = fpos
-
+    del processed_trajs
+    gc.collect()
     counts = dt.markov.TransitionCountEstimator(
         lagtime=config.ligand_model.markov_lag, count_mode="sliding"
     )
@@ -594,6 +600,18 @@ def processSimulations(
     spawncounts_mapped[core_set] = spawncounts
     assignments_mapped = np.ones(num_micro) * -1
     assignments_mapped[core_set] = coarse_msm.assignments[core_idx]
+    
+    dihedral_trajs = {}
+    for e in range(1, epoch_num + 1):
+        for i in range(config.general.num_seeds):
+            arr_path = workspace.get_files(
+                workspace.get_files_by_tags(
+                    [f"seed_{i}", f"run_epoch_{e}", "dihedral_projection"]
+                )
+            )
+            array = np.load(arr_path.abs_path)
+            parent_dir = workspace.get_files(workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])).abs_path
+            dihedral_trajs[parent_dir] = array
 
     frame_selection = []
     # list to be populated by (source, microstate, frame 0-indexed )
@@ -625,7 +643,10 @@ def processSimulations(
                 f"representing microstate {frame[1]} assigned to macrostate {assignments_mapped[frame[1]]}"
             )
             frame_selection.append(frame)
-
+        del dihedral_data
+        gc.collect()
+    del dihedral_trajs
+    gc.collect()
     respawn_by_source_sim = {}
     for frame in frame_selection:
         if frame[0] not in respawn_by_source_sim:
@@ -654,7 +675,8 @@ def processSimulations(
                         [f"run_epoch_{e}", f"seed_{i}", "prod_traj"]
                     )
                 )
-                loaded = pt.load(traj.abs_path, top=topo.abs_path)
+                
+                # Process frames using cpptraj
                 for frame in respawn_by_source_sim[respawn_dir.abs_path]:
                     print(frame)
                     core_name = (
@@ -679,16 +701,33 @@ def processSimulations(
                         os.path.join(dir_path, topo.filename),
                         tags=["topology", f"seed_{seed_num}", f"epoch_{epoch_num}"],
                     )
+                    
+                    # Use cpptraj to extract specific frame
                     crd_path = os.path.join(dir_path, "selected_respawn.rst")
-                    pt.write_traj(crd_path, loaded, frame_indices=[frame[2]])
-                    shutil.move(
-                        os.path.join(dir_path, "selected_respawn.rst.1"), crd_path
-                    )
+                    cpptraj_input = f"""
+    parm {topo.abs_path}
+    trajin {traj.abs_path} 10
+    trajout {crd_path} restart onlyframes {frame[2]+1}
+    run
+    quit
+    """
+                    cpptraj_script = os.path.join(dir_path, "extract_frame.cpptraj")
+                    with open(cpptraj_script, 'w') as f:
+                        f.write(cpptraj_input)
+                    
+                    # Run cpptraj
+                    subprocess.run(['cpptraj', '-i', cpptraj_script], check=True)
+                    
+                    # Clean up script
+                    os.remove(cpptraj_script)
+                    
                     workspace.add_file(
                         crd_path,
                         tags=[f"seed_{seed_num}", "coords", f"epoch_{epoch_num}"],
                     )
                     seed_num += 1
+                
+                gc.collect()
 
     if workspace.check_all_files():
         logger.critical(

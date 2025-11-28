@@ -101,6 +101,11 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
     def get_files_by_tags(self, tags, logic: Literal["or", "and", "contains"] = "and"):
         if isinstance(tags, str):
             tags = [tags]
+        
+        if logic == "and":
+            if any([t not in self.tag_dict for t in tags]):
+                return None
+        
         selected_fids = set()
         if logic == "contains":
             if len(tags) > 1:
@@ -119,12 +124,16 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
                 selected_fids = set.union(*tmp)
         if len(selected_fids) == 1:
             selected_fids = list(selected_fids)[0]
+        elif len(selected_fids) == 0:
+            return None
         return selected_fids
 
     def get_files(self, fids):
         if isinstance(fids, int):
+            if fids not in self.files: return None
             return self.files[fids]
         else:
+            if any([f in self.files for f in fids]): return None
             return [self.files[fid] for fid in fids]
 
     def check_all_files(self) -> bool:

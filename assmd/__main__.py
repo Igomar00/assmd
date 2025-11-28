@@ -72,6 +72,7 @@ def main():
         init_executor.update_parameters(
             timeout_min=10,
             tasks_per_node=1,
+            mem_gb=8,
             nodes=1,
             slurm_partition=job_def.slurm_master.partition,
             slurm_job_name=job_def.slurm_master.name,

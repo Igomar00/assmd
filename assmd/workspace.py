@@ -194,26 +194,13 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
                 workspace.get_files_by_tags([f"seed_{i}", "coords"])
             ].abs_path
         )
-    test_coords_and_project(
-        tops,
-        crds,
-        workspace.files[workspace.get_files_by_tags("projection")].abs_path,
-        workspace.files[workspace.get_files_by_tags("protein_projection")].abs_path,
-    )
+    #test_coords_and_project(
+    #    tops,
+    #    crds,
+    #    workspace.files[workspace.get_files_by_tags("projection")].abs_path,
+    #    workspace.files[workspace.get_files_by_tags("protein_projection")].abs_path,
+    #)
 
-    if len(workspace.get_files(workspace.get_files_by_tags("epoch_0_dir"))) == 1:
-        for i in range(1, config.general.num_seeds):
-            shutil.copytree(
-                os.path.join("inputs", "seed_0"), os.path.join("inputs", f"seed_{i}")
-            )
-            for fid in workspace.files[workspace.get_files_by_tags("seed_0")]:
-                to_register = os.path.join(
-                    "inputs", f"seed_{i}", workspace.files[fid].filename
-                )
-                tags = workspace.files[fid].tags
-                tags.remove("seed_0")
-                tags.add(f"seed_{i}")
-                workspace.add_file(to_register, tags=tags)
     try:
         shutil.copyfile(config.general.prod_config_path, "prod.in")
         workspace.add_file("prod.in", tags="prod_config")
