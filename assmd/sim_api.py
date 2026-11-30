@@ -87,6 +87,53 @@ def expected_frames(mdin):
     return int(nstlim.group(1)) // int(ntwx.group(1))
 
 
+PMEMD_STAGES = ("heating", "equil", "prod")  # <stage>.in in every run folder
+# pmemd maps ig one-to-one onto its CPU generator's two seeds only below 31328 * 30081 (random.F90, amrset_gen); the
+# GPU generator takes ig as it is (curandSetPseudoRandomGeneratorSeed). Seeds stay in [1, PMEMD_SEED_RANGE].
+PMEMD_SEED_RANGE = 31328 * 30081 - 1
+SEED_MARK = "! run seed written by assmd"
+
+
+def pmemd_seed(entropy, epoch_num, run, stage, attempt) -> int:
+    """Random seed (ig) of one pmemd stage of one run attempt: 1 + (entropy + index) mod PMEMD_SEED_RANGE, where index
+    numbers (epoch, run < 10000, stage, attempt < 10) without gaps. So all seeds of a campaign differ (copies of one
+    respawn frame diverge; a retry does not repeat the failed trajectory) and follow from the logged entropy."""
+    if not (0 <= run < 10000 and 0 <= attempt < 10):
+        raise ValueError(f"run {run} / attempt {attempt} outside the seed numbering")
+    index = ((epoch_num * 10000 + run) * len(PMEMD_STAGES) + PMEMD_STAGES.index(stage)) * 10 + attempt
+    return 1 + (entropy + index) % PMEMD_SEED_RANGE
+
+
+def set_pmemd_seed(mdin, seed):
+    """Write 'ig = seed' into the &cntrl namelist of an AMBER input, right after '&cntrl', replacing a line written
+    before by this function (marked SEED_MARK)."""
+    with open(mdin) as f:
+        lines = [line for line in f if SEED_MARK not in line]
+    for i, line in enumerate(lines):
+        if line.strip().lower().startswith("&cntrl"):
+            lines.insert(i + 1, f"  ig = {seed},  {SEED_MARK}\n")
+            break
+    else:
+        raise ValueError(f"{mdin}: no &cntrl namelist")
+    with open(mdin, "w") as f:
+        f.writelines(lines)
+
+
+def sets_seed(mdin) -> bool:
+    """True if the &cntrl namelist of an AMBER input assigns ig itself (comments after '!' ignored)."""
+    inside = False
+    with open(mdin) as f:
+        for line in f:
+            text = line.split("!")[0]
+            if text.strip().lower().startswith("&cntrl"):
+                inside = True
+            elif inside and text.strip().startswith("/"):
+                return False
+            if inside and re.search(r"(?i)(^|[\s,])ig\s*=", text):
+                return True
+    return False
+
+
 def _copy_verified(src, dst):
     """Copy src -> dst through a temporary name next to dst, fsync, compare sizes, then rename (atomic: dst is either
     the old file or the complete new one, never a partial copy)."""

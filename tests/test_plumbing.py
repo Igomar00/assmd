@@ -291,6 +291,106 @@ def test_init_rejects_frame_mismatch_and_broken_projection():
             raise AssertionError(f"initialisation accepted {what}")
 
 
+def _pmemd_cpu_seeds(ig):
+    """pmemd's own mapping of ig onto its CPU generator's seeds (random.F90, amrset_gen), transcribed."""
+    is1 = min(max(ig // 30081 + 1, 1), 31328)
+    is2 = min(max(1, ig % 30081 + 1), 30081)
+    return is1, is2
+
+
+def test_pmemd_seeds_distinct_and_in_range():
+    # every (epoch, run, stage, attempt) of a large campaign gets its own seed, inside the range where pmemd's CPU
+    # generator still tells seeds apart; the first value past the range collides there (why the range ends where it does)
+    seeds = [sa.pmemd_seed(270981223632634180003617332833181638825, e, r, s, a)
+             for e in range(1, 13) for r in range(50) for s in sa.PMEMD_STAGES for a in range(3)]
+    assert len(set(seeds)) == len(seeds) and min(seeds) >= 1 and max(seeds) <= sa.PMEMD_SEED_RANGE
+    assert len({_pmemd_cpu_seeds(x) for x in seeds}) == len(seeds)
+    top = sa.PMEMD_SEED_RANGE
+    assert _pmemd_cpu_seeds(top) != _pmemd_cpu_seeds(top - 1)
+    assert _pmemd_cpu_seeds(top + 1) == _pmemd_cpu_seeds(top + 1 - 30081)  # beyond the range: clamped, collides
+    assert sa.pmemd_seed(7, 2, 3, "prod", 1) == sa.pmemd_seed(7, 2, 3, "prod", 1)  # reproducible
+    assert sa.pmemd_seed(7, 2, 3, "prod", 1) != sa.pmemd_seed(8, 2, 3, "prod", 1)  # campaign-specific
+    for bad in ((10000, 0), (0, 10)):
+        try:
+            sa.pmemd_seed(7, 1, bad[0], "heating", bad[1])
+        except ValueError:
+            continue
+        raise AssertionError(f"run/attempt {bad} accepted")
+
+
+HEAT_IN = "/mnt/storage_5/scratch/pl0252-02/asmd/asmd_protocols/linb-wt_be/prod/heat.in"
+
+
+def test_set_pmemd_seed_writes_one_ig_into_cntrl():
+    with TmpDir() as d:
+        mdin = os.path.join(d, "heating.in")
+        if os.path.exists(HEAT_IN):
+            shutil.copyfile(HEAT_IN, mdin)  # real protocol: &cntrl + &wt sections, '!' inside a quoted mask
+        else:
+            with open(mdin, "w") as f:
+                f.write("heating\n&cntrl\n  imin = 0, ntt = 3,\n  restraintmask = \"(:1-295&!@H=)\",\n/\n")
+        original = open(mdin).read().splitlines()
+        assert not sa.sets_seed(mdin)
+        sa.set_pmemd_seed(mdin, 123)
+        sa.set_pmemd_seed(mdin, 456)  # a retry rewrites it
+        lines = open(mdin).read().splitlines()
+        added = [line for line in lines if "ig =" in line]
+        assert len(added) == 1 and added[0].split(",")[0].strip() == "ig = 456", added
+        k = lines.index(added[0])
+        assert lines[k - 1].strip().lower().startswith("&cntrl")  # inside &cntrl, right after its first line
+        assert lines[:k] + lines[k + 1:] == original  # nothing else changed
+        assert sa.sets_seed(mdin)
+
+
+def test_sets_seed_reads_only_cntrl_assignments():
+    with TmpDir() as d:
+        cases = {"title with ig = 5\n&cntrl\n  ntt = 3, ! ig = 7 in a comment\n/\n&wt type='END' /\n": False,
+                 "t\n&cntrl\n  ntt = 3, ig = 71277,\n/\n": True,
+                 "t\n&cntrl\n  ntt = 3,\n  IG=-1\n/\n": True}
+        for text, want in cases.items():
+            p = os.path.join(d, "x.in")
+            with open(p, "w") as f:
+                f.write(text)
+            assert sa.sets_seed(p) is want, text
+
+
+def test_fake_pmemd_copies_diverge_only_with_different_ig():
+    # the dry-run engine behaves like pmemd here: one structure, two seeds -> two trajectories; same seed -> same one
+    with TmpDir() as d:
+        top, _ = tiny_system(d, 1)
+        pt.write_traj(os.path.join(d, "start.rst"), pt.load(top), format="restart", overwrite=True)
+        os.replace(os.path.join(d, "start.rst.1"), os.path.join(d, "start.rst"))
+        trajs = []
+        for name, ig in (("a", 11), ("b", 12), ("c", 11)):
+            run = os.path.join(d, name)
+            os.makedirs(run)
+            for f in ("topology.pdb", "start.rst"):
+                shutil.copyfile(os.path.join(d, f), os.path.join(run, f))
+            with open(os.path.join(run, "heating.in"), "w") as f:
+                f.write("&cntrl\n nstlim = 50, ntwx = 10,\n/\n")
+            sa.set_pmemd_seed(os.path.join(run, "heating.in"), ig)
+            saved = os.environ["PATH"]
+            os.environ["PATH"] = os.path.join(HERE, "dryrun", "bin") + ":" + saved
+            try:
+                assert sa.launch_heating(run, "topology.pdb", "start.rst")[0] == 0
+            finally:
+                os.environ["PATH"] = saved
+            trajs.append(pt.load(os.path.join(run, "heating_traj.nc"), top=top).xyz)
+        assert not np.allclose(trajs[0], trajs[1]) and np.array_equal(trajs[0], trajs[2])
+
+
+def test_init_rejects_protocol_with_fixed_seed():
+    with TmpDir() as d:
+        cfg = _init_config(d, [_seed(d)])
+        with open(cfg.general.prod_config_path, "w") as f:  # 20 frames as configured; only ig is wrong
+            f.write("&cntrl\n nstlim = 200, ntwx = 10, ig = 5,\n/\n")
+        try:
+            ws.prepare_initial_workspace(cfg)
+        except SystemExit:
+            return
+        raise AssertionError("a protocol with a fixed ig was accepted")
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

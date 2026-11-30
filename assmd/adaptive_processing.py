@@ -433,9 +433,7 @@ def check_respawn_frame(crd_path, topo_path, expected_row, projection_fn, tol=RE
 def epoch_seed_sequence(config, epoch_num):
     """Random stream of an epoch's processing: SeedSequence(campaign entropy, spawn_key=(epoch_num,)), reproducible from
     the logged entropy and independent between epochs (until 2026-11-26 every epoch reused the campaign's stream)."""
-    entropy = config.general.os_enthropy_seed
-    entropy = getattr(entropy, "entropy", entropy)  # configs stored before 2026-11-26 hold a SeedSequence object
-    return np.random.SeedSequence(entropy, spawn_key=(epoch_num,))
+    return np.random.SeedSequence(conf.campaign_entropy(config), spawn_key=(epoch_num,))
 
 
 def load_projection(path, name):

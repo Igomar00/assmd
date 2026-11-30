@@ -20,20 +20,29 @@ if [ "${1:-}" == "--dryrun" ]; then
     [ -d "$TOY" ] || python -I "$TESTS/dryrun/make_toy_system.py" "$TOY"
     mkdir -p "$OUT"
     D="$TESTS/dryrun"
-    echo "== dry run (clean) in $OUT"
-    python -I "$D/run_dryrun.py" --code "$ROOT" --toy "$TOY" --out "$OUT/clean" --kmeans-seed "" || status=1
-    echo "== dry run with failed / truncated runs: must end identical to the clean one"
-    python -I "$D/run_dryrun.py" --code "$ROOT" --toy "$TOY" --out "$OUT/failures" --kmeans-seed "" \
-        --failures "seed_4:heating:fail;e2s1_:prod:fail;e2s3_:prod:short" || status=1
-    python "$D/compare_dryruns.py" "$OUT/clean" "$OUT/failures" | tail -5 || status=1
-    grep -c "Resubmitting failed run" "$OUT/failures/assmd.log" | sed 's/^/retries (expected 3): /'
-    echo "== restart from 2_presim: must reproduce epochs 2-3 (log lines differ: the restart log starts at epoch 2)"
-    W="$OUT/clean/workdir"
+    run() { python -I "$D/run_dryrun.py" --code "$ROOT" --kmeans-seed "" "$@" || status=1; }
+    same() { python "$D/compare_dryruns.py" "$1" "$2" | grep -E "^(files|dumps|registry|log selections):"; \
+             python "$D/compare_dryruns.py" "$1" "$2" | grep -q "^${3:-IDENTICAL}" || { echo "NOT AS EXPECTED"; status=1; }; }
+    echo "== two clean dry runs in $OUT: must be identical (all randomness follows from the campaign entropy)"
+    run --toy "$TOY" --out "$OUT/clean_A"
+    run --toy "$TOY" --out "$OUT/clean_B"
+    same "$OUT/clean_A" "$OUT/clean_B"
+    echo "== failed and truncated runs: 3 retries, each with a new pmemd seed written into its inputs"
+    run --toy "$TOY" --out "$OUT/failures" --failures "seed_4:heating:fail;e2s1_:prod:fail;e2s3_:prod:short"
+    n=$(grep -c "Resubmitting failed run" "$OUT/failures/assmd.log"); a=$(grep -c "attempt 2: pmemd ig" "$OUT/failures/assmd.log")
+    echo "retries $n, second-attempt seeds $a (expected 3 and 3)"; [ "$n" = 3 ] && [ "$a" = 3 ] || status=1
+    grep -q "ASSMD COMPLETED" "$OUT/failures/assmd.log" || { echo "failure run did not complete"; status=1; }
+    echo "== inputs carry the logged seed (epoch 1, seed 4, heating, attempt 2)"
+    want=$(grep "seed 4 attempt 2: pmemd ig" "$OUT/failures/assmd.log" | head -1 | sed -E "s/.*'heating': ([0-9]+).*/\1/")
+    grep -q "ig = $want," "$OUT/failures/workdir/epoch_1_runs/seed_4/heating.in" && echo "ok (ig = $want)" || { echo "seed not in input"; status=1; }
+    echo "== restart clean_B from 2_presim: must reproduce clean_A (log lines differ: the restart log starts at epoch 2)"
+    W="$OUT/clean_B/workdir"
     rm -rf "$W"/epoch_2_respawn "$W"/epoch_3_runs "$W"/epoch_3_respawn "$W"/2_postsim.chkpoint "$W"/2_processed.chkpoint \
         "$W"/3_*.chkpoint "$W"/epoch_2_*MSM.dump "$W"/epoch_3_*MSM.dump
-    mv "$OUT/clean/assmd.log" "$OUT/clean/first_attempt.log.orig"
-    python -I "$D/run_dryrun.py" --code "$ROOT" --out "$OUT/clean" --restart 2_presim.chkpoint --kmeans-seed "" || status=1
-    python "$D/compare_dryruns.py" "$OUT/failures" "$OUT/clean" | grep -E "^(files|dumps|registry):" || status=1
+    mv "$OUT/clean_B/assmd.log" "$OUT/clean_B/first_attempt.log.orig"
+    run --out "$OUT/clean_B" --restart 2_presim.chkpoint
+    python "$D/compare_dryruns.py" "$OUT/clean_A" "$OUT/clean_B" | grep -E "^(files|dumps|registry):" | tee "$OUT/restart_cmp.txt"
+    [ "$(grep -c identical "$OUT/restart_cmp.txt")" = 3 ] || { echo "restart did not reproduce the run"; status=1; }
 fi
 echo "== overall: $([ $status -eq 0 ] && echo OK || echo FAILED)"
 exit $status

@@ -231,17 +231,26 @@ def run_packed(n_runs, k, submit_bundles, run_ok, update_rate, epoch_num, logger
     return results
 
 
-def _run_stage(config: conf.JobConfig, work_files, epoch_num, k, job, stage) -> list[Tuple[int, str]]:
+def _run_stage(config: conf.JobConfig, work_files, epoch_num, k, job, stage, seeded) -> list[Tuple[int, str]]:
     """One stage of an epoch for all runs: SLURM jobs of k runs each (job(runs) -> submitit function and arguments),
     scheduled and retried by run_packed; a run counts as done when its <stage> outputs pass
-    validate_simulation_outputs."""
+    validate_simulation_outputs. Before every submission of a run, the inputs of the stages it will run (seeded) get
+    that attempt's pmemd seed (sim_api.pmemd_seed)."""
     logger = logging.getLogger(__name__)
     executor = node_executor(config, k)
+    entropy = conf.campaign_entropy(config)
+    attempts = [0] * len(work_files)
 
     def submit_bundles(groups):
         submitted = []
         with executor.batch():
             for g in groups:
+                for i in g:
+                    seeds = {s: sa.pmemd_seed(entropy, epoch_num, i, s, attempts[i]) for s in seeded}
+                    for s, ig in seeds.items():
+                        sa.set_pmemd_seed(os.path.join(work_files[i][0].abs_path, f"{s}.in"), ig)
+                    logger.info(f"seed {i} attempt {attempts[i] + 1}: pmemd ig {seeds}")
+                    attempts[i] += 1
                 runs = [(work_files[i][0].abs_path, work_files[i][1], work_files[i][2]) for i in g]
                 submitted.append((executor.submit(*job(runs)), g))
         for submitted_job, g in submitted:
@@ -294,10 +303,11 @@ def launch_epoch(
                 f"({node.ncpus * k} CPUs, {node.memory_gb * k if node.memory_gb else 'default'} GB each, "
                 f"local SSD {'--tmp=' + ssd if ssd else 'off'})"
             )
-            outputs = _run_stage(config, work_files, epoch_num, k, lambda runs: (sa.launch_bundle, runs, ssd), "prod")
+            outputs = _run_stage(config, work_files, epoch_num, k, lambda runs: (sa.launch_bundle, runs, ssd), "prod",
+                                 sa.PMEMD_STAGES)
         else:
             outputs = _run_stage(config, work_files, epoch_num, 1,
-                                 lambda runs: (sa.run_list, sa.launch_everything, runs), "prod")
+                                 lambda runs: (sa.run_list, sa.launch_everything, runs), "prod", sa.PMEMD_STAGES)
     else:
         if k > 1:
             raise ValueError(
@@ -309,7 +319,7 @@ def launch_epoch(
         outputs = []
         for launch, stage in stages:
             outputs += _run_stage(config, work_files, epoch_num, 1,
-                                  lambda runs, launch=launch: (sa.run_list, launch, runs), stage)
+                                  lambda runs, launch=launch: (sa.run_list, launch, runs), stage, (stage,))
             work_files = [(w[0], w[1], f"{stage}_coords.rst") for w in work_files]  # next stage starts from here
     if ssd and k == 1:
         logger.warning("local_ssd is set but used only for packed epochs (runs_per_gpu > 1): runs wrote to their run "

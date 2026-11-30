@@ -4,8 +4,9 @@
 
 The sandbox (<sandbox dir>/workdir) mirrors the checkpoint's file registry: registered folders are created as real
 folders, registered files become symlinks to the campaign's files (read-only use), and so do the unregistered files of
-the run folders (production outputs of a postsim checkpoint), EXCEPT what processing writes (prod_projection.npy,
-dihedrals.npy): np.save on a symlink would write through it into the campaign. The checkpoint is rewritten with the
+the run folders (production outputs of a postsim checkpoint), EXCEPT what the sampler writes: prod_projection.npy and
+dihedrals.npy are left out (np.save on a symlink would write through it into the campaign) and the MD inputs (*.in,
+which get each run's pmemd seed) are copied. The checkpoint is rewritten with the
 sandbox paths (working_dir, slurm_log_dir, log, every registry entry) and saved as <sandbox dir>/workdir/<name>.
 --num-epoch (default: the checkpoint's epoch) stops the resumed sampler after that epoch's processing.
 --ncpus overrides slurm_master.ncpus (threads of the clustering).
@@ -14,6 +15,7 @@ Refuses an existing sandbox dir; afterwards checks that none of the files proces
 import argparse
 import os
 import pickle
+import shutil
 import sys
 
 KEEP_OUT = ("prod_projection.npy", "dihedrals.npy")  # written by processing: must not be symlinks
@@ -53,8 +55,11 @@ def main():
                 for name in os.listdir(fb.abs_path):  # run folder: production outputs are not registered yet
                     src = os.path.join(fb.abs_path, name)
                     if os.path.isfile(src) and name not in KEEP_OUT and not os.path.lexists(os.path.join(new, name)):
-                        os.symlink(src, os.path.join(new, name))
-                        n_links += 1
+                        if name.endswith(".in"):  # MD inputs get the run seed written into them: real copies
+                            shutil.copyfile(src, os.path.join(new, name))
+                        else:
+                            os.symlink(src, os.path.join(new, name))
+                            n_links += 1
         else:
             os.makedirs(os.path.dirname(new), exist_ok=True)
             if not os.path.lexists(new):

@@ -8,8 +8,9 @@ Accepts the command lines sim_api builds (-O -i -p -c -o -r -x [-ref]) and write
 Motion: the U01 ligand hops between wells along x (overdamped Langevin in V(x) = A cos(2 pi x / L), relative to its
 input position, so respawns continue from where they were cut); every other atom gets independent Gaussian noise
 around its input position (protein dihedrals scatter, some across +-180 degrees).
-Deterministic: the random stream is seeded from the input coordinates and the stage, so equal inputs give equal outputs
-(old and new sampler code can then be compared run by run).
+Deterministic: the random stream is seeded from the input coordinates, the stage and ig of the &cntrl namelist (if set,
+as assmd does since 2026-11-26), so equal inputs give equal outputs (old and new sampler code can then be compared run by
+run) and, like pmemd, copies of one structure with different ig diverge.
 
 Failure injection, env FAKE_PMEMD_FAILURES = "<substring>:<stage>:<mode>[;...]": in a run folder whose name contains
 <substring>, stage heating|equil|prod fails the FIRST time it runs there; mode 'fail' = exit 1 without outputs,
@@ -61,8 +62,9 @@ if mode == "fail":
 
 start = pt.load(opts["-c"], top=opts["-p"])
 xyz0 = np.array(start.xyz[0], dtype=float)
+ig = re.search(r"(?i)(?:^|[\s,])ig\s*=\s*(-?\d+)", txt)
 with open(opts["-c"], "rb") as f:
-    seed = zlib.crc32(f.read() + stage.encode())
+    seed = zlib.crc32(f.read() + stage.encode() + (ig.group(1).encode() if ig else b""))
 rng = np.random.default_rng(seed)
 
 lig = start.top.select(":U01")

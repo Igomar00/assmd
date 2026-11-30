@@ -7,6 +7,7 @@ job:
   slurm_log_dir: "/mnt/storage_5/scratch/pl0252-02/asmd/asmd_runs/<cfg>/slogs"  # submitit pickles: keep on scratch (Lustre), never on NFS
 
   general:
+    # MD inputs must not set ig: assmd writes a distinct pmemd seed into every run's copies (checked at start)
     prod_config_path: "/path/to/prod.in"     # AMBER production input; nstlim // ntwx must equal prod_num_frames (checked at start)
     pre_epoch_heating: True                  # heating before every run
     heating_config_path: "/path/to/heat.in"  # restrained to the start structure (-ref)
@@ -17,7 +18,8 @@ job:
     num_epoch: 10
     max_concurent: 50                        # GPU jobs running at once (divided by runs_per_gpu for bundles)
     update_rate: 600                         # s between checks of the running jobs
-    # os_enthropy_seed: 12345                # random seed of the campaign; unset = drawn at start and logged
+    # os_enthropy_seed: 12345                # random seed of the campaign (clustering, respawn draw, pmemd seeds);
+                                             # unset = drawn at start and logged
 
   slurm_node:                                # simulation jobs
     partition: "proxima"

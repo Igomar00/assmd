@@ -89,6 +89,16 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
             f"{frames} frames (nstlim // ntwx)"
         )
         sys.exit(1)
+    protocols = [config.general.prod_config_path]
+    protocols += [config.general.equil_config_path] if config.general.pre_epoch_equil else []
+    protocols += [config.general.heating_config_path] if config.general.pre_epoch_heating else []
+    for path in protocols:
+        if sa.sets_seed(path):
+            logger.critical(
+                f"{path} sets ig: remove it, assmd gives every run and stage its own pmemd seed (a fixed ig would make "
+                "copies of the same respawn frame identical)"
+            )
+            sys.exit(1)
     seeds = list(zip(config.init.seed_parm_paths, config.init.seed_paths))
     if len(seeds) == 1:
         seeds *= config.general.num_seeds  # one seed system, copied to every seed

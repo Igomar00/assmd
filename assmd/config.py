@@ -73,6 +73,12 @@ class JobConfig(BaseModel):
     ligand_model: MSMConfig
 
 
+def campaign_entropy(config: JobConfig) -> int:
+    """The campaign's random entropy (general.os_enthropy_seed). Configs stored before 2026-11-26 hold a SeedSequence."""
+    entropy = config.general.os_enthropy_seed
+    return getattr(entropy, "entropy", entropy)
+
+
 def loadConfig(config_path: str) -> JobConfig:  # Claude Sonnet 3.5
     """
     Load and validate configuration from a YAML file.
