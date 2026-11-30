@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import os
+import tempfile
 import threading
 import time
 from typing import Tuple
@@ -14,9 +15,8 @@ MDINFO_MIRROR_S = 300  # a run on local SSD copies its mdinfo to the run folder 
 RUN_INPUTS = ("heating.in", "equil.in", "prod.in")  # read by launch_everything besides topology and coords
 
 
-def safe_chdir(directory):
-    max_retries = 5
-    retry_delay = 600
+def safe_chdir(directory, max_retries=5, retry_delay=600):
+    """chdir, retrying a stale NFS file handle (ESTALE) every retry_delay s; raises when it cannot change directory."""
     for attempt in range(max_retries):
         try:
             os.chdir(directory)
@@ -31,9 +31,8 @@ def safe_chdir(directory):
             else:
                 raise  # Re-raise if it's a different error
 
-    # If we get here, all retries failed
-    print(f"Failed to change to directory {directory} after {max_retries} attempts")
-    return False
+    # all retries failed: never go on in the wrong folder (pmemd would write another run's files)
+    raise OSError(errno.ESTALE, f"Failed to change to directory {directory} after {max_retries} attempts")
 
 
 def _launch_everything_safe(working_directory, topology, coords) -> Tuple[int, str]:
@@ -43,6 +42,19 @@ def _launch_everything_safe(working_directory, topology, coords) -> Tuple[int, s
         return launch_everything(working_directory, topology, coords)
     except Exception as e:  # noqa: BLE001 - reported back to the sampler as a failed run
         return -1, f"Exception in {working_directory}: {e!r}"
+
+
+def run_list(launch, runs) -> list:
+    """launch(working_directory, topology, coords) for every run in turn: the job function of one-simulation-per-GPU
+    jobs (runs_per_gpu = 1). Returns one (status, description) per run, like launch_bundle; an exception becomes a
+    failed result."""
+    results = []
+    for working_directory, topology, coords in runs:
+        try:
+            results.append(launch(working_directory, topology, coords))
+        except Exception as e:  # noqa: BLE001 - reported back to the sampler as a failed run
+            results.append((-1, f"Exception in {working_directory}: {e!r}"))
+    return results
 
 
 def local_ssd_dir():
@@ -190,7 +202,12 @@ def _mps_control(command: str) -> subprocess.CompletedProcess:
     )
 
 
-def launch_bundle(runs) -> list:
+def ssd_bytes(size: str) -> int:
+    """Bytes of a SLURM size such as '100G' (M/G/T, powers of 1024 as in SLURM)."""
+    return int(size[:-1]) * 1024 ** "MGT".index(size[-1]) * 1024 ** 2
+
+
+def launch_bundle(runs, local_ssd_size=None) -> list:
     """Run several simulations concurrently on the ONE GPU of this job through NVIDIA MPS.
 
     runs: list of (working_directory, topology, coords); each run does exactly what launch_everything does
@@ -199,14 +216,21 @@ def launch_bundle(runs) -> list:
 
     Without MPS, time-sliced sharing of a GPU is ~3x SLOWER in total than one run per GPU (benchmark 2026-11-23),
     so if the MPS daemon cannot be started this raises instead of running the bundle unshared.
+    local_ssd_size: the --tmp the job requested (e.g. '100G'). If the job's local-SSD folder exists but its file system
+    has less free space than that (SLURM does not guarantee it: other users' data, gpu13 2026-11-26), every run is
+    reported failed without starting, so the sampler retries them.
     The MPS pipe directory holds a UNIX socket, which NFS/Lustre cannot hold: it lives in /tmp (tmpfs on eagle's GPU
     nodes, a few KB of the job's memory). One daemon per job; it only sees this job's GPU (CUDA_VISIBLE_DEVICES).
     """
-    import multiprocessing as mp
-    import shutil
-    import tempfile
-
     runs = [tuple(r) for r in runs]
+    local_root = local_ssd_dir()
+    if local_root and local_ssd_size:
+        free = shutil.disk_usage(local_root).free
+        if free < ssd_bytes(local_ssd_size):
+            msg = (f"local SSD {local_root} has {free / 1024**3:.1f} GiB free, less than the requested --tmp "
+                   f"{local_ssd_size}: bundle not started")
+            print(f"launch_bundle: {msg}", flush=True)
+            return [(-1, msg)] * len(runs)
     job_id = os.environ.get("SLURM_JOB_ID", "nojob")
     mps_root = tempfile.mkdtemp(prefix=f"assmd_mps_{job_id}_", dir="/tmp")
     saved = {k: os.environ.get(k) for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY")}
@@ -255,155 +279,43 @@ def launch_bundle(runs) -> list:
                 os.environ[k] = v
 
 
+def _pmemd(stage, topology, coords, ref=None) -> Tuple[int, str]:
+    """pmemd.cuda for one stage in the current folder: <stage>.in -> <stage>_log.out, <stage>_coords.rst,
+    <stage>_traj.nc (positional restraints on ref if given). Returns (0, command) or (-1, command + exit status + the
+    end of pmemd's stderr)."""
+    cmd = ["pmemd.cuda", "-O", "-i", f"{stage}.in", "-p", topology, "-c", coords, "-o", f"{stage}_log.out",
+           "-r", f"{stage}_coords.rst", "-x", f"{stage}_traj.nc"]
+    if ref is not None:
+        cmd += ["-ref", ref]
+    try:
+        subprocess.run(cmd, check=True, text=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        return -1, f"Command {cmd} returned non-zero exit status {e.returncode}; stderr: {(e.stderr or '').strip()[-1000:]}"
+    return 0, " ".join(cmd)
+
+
 def launch_prod(working_directory, topology, coords) -> Tuple[int, str]:
     safe_chdir(working_directory)
-
-    cmd = [
-        "pmemd.cuda",
-        "-O",
-        "-i",
-        "prod.in",
-        "-p",
-        topology,
-        "-c",
-        coords,
-        "-o",
-        "prod_log.out",
-        "-r",
-        "prod_coords.rst",
-        "-x",
-        "prod_traj.nc",
-    ]
-    try:
-        result = subprocess.run(cmd, check=True, text=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        return -1, str(e)
-    return 0, " ".join(cmd)
+    return _pmemd("prod", topology, coords)
 
 
 def launch_equil(working_directory, topology, coords) -> Tuple[int, str]:
     safe_chdir(working_directory)
-
-    cmd = [
-        "pmemd.cuda",
-        "-O",
-        "-i",
-        "equil.in",
-        "-p",
-        topology,
-        "-c",
-        coords,
-        "-o",
-        "equil_log.out",
-        "-r",
-        "equil_coords.rst",
-        "-x",
-        "equil_traj.nc",
-        "-ref",
-        coords,
-    ]
-    try:
-        result = subprocess.run(cmd, check=True, text=True, capture_output=True)
-    except subprocess.CalledProcessError:
-        return -1, " ".join(cmd)
-    return 0, " ".join(cmd)
+    return _pmemd("equil", topology, coords, ref=coords)
 
 
 def launch_heating(working_directory, topology, coords) -> Tuple[int, str]:
     safe_chdir(working_directory)
-
-    cmd = [
-        "pmemd.cuda",
-        "-O",
-        "-i",
-        "heating.in",
-        "-p",
-        topology,
-        "-c",
-        coords,
-        "-o",
-        "heating_log.out",
-        "-r",
-        "heating_coords.rst",
-        "-x",
-        "heating_traj.nc",
-        "-ref",
-        coords,
-    ]
-    try:
-        result = subprocess.run(cmd, check=True, text=True, capture_output=True)
-    except subprocess.CalledProcessError:
-        return -1, " ".join(cmd)
-    return 0, " ".join(cmd)
+    return _pmemd("heating", topology, coords, ref=coords)
 
 
 def launch_everything(working_directory, topology, coords) -> Tuple[int, str]:
+    """heating (restrained to the start structure) -> equilibration (restrained to the heated structure) -> production,
+    in working_directory; stops at the first failing stage and returns its result."""
     safe_chdir(working_directory)
-
-    cmd = [
-        "pmemd.cuda",
-        "-O",
-        "-i",
-        "heating.in",
-        "-p",
-        topology,
-        "-c",
-        coords,
-        "-o",
-        "heating_log.out",
-        "-r",
-        "heating_coords.rst",
-        "-x",
-        "heating_traj.nc",
-        "-ref",
-        coords,
-    ]
-
-    try:
-        result = subprocess.run(cmd, check=True, text=True, capture_output=True)
-    except subprocess.CalledProcessError:
-        return -1, " ".join(cmd)
-
-    cmd = [
-        "pmemd.cuda",
-        "-O",
-        "-i",
-        "equil.in",
-        "-p",
-        topology,
-        "-c",
-        "heating_coords.rst",
-        "-o",
-        "equil_log.out",
-        "-r",
-        "equil_coords.rst",
-        "-x",
-        "equil_traj.nc",
-        "-ref",
-        "heating_coords.rst",
-    ]
-    try:
-        result = subprocess.run(cmd, check=True, text=True, capture_output=True)
-    except subprocess.CalledProcessError:
-        return -1, " ".join(cmd)
-    cmd = [
-        "pmemd.cuda",
-        "-O",
-        "-i",
-        "prod.in",
-        "-p",
-        topology,
-        "-c",
-        "equil_coords.rst",
-        "-o",
-        "prod_log.out",
-        "-r",
-        "prod_coords.rst",
-        "-x",
-        "prod_traj.nc",
-    ]
-    try:
-        result = subprocess.run(cmd, check=True, text=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        return -1, str(e)
-    return 0, " ".join(cmd)
+    status, desc = _pmemd("heating", topology, coords, ref=coords)
+    if status == 0:
+        status, desc = _pmemd("equil", topology, "heating_coords.rst", ref="heating_coords.rst")
+    if status == 0:
+        status, desc = _pmemd("prod", topology, "equil_coords.rst")
+    return status, desc

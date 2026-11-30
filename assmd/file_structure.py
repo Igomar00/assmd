@@ -8,6 +8,7 @@ Dataclases for file menagement in adaptive sampling protocol
 import os
 import shutil
 import time
+import logging
 from typing import Literal
 
 
@@ -43,13 +44,13 @@ class FileBase:
         self.tags = set()
 
     def changed(self):
-        if not self.protected:
-            return False
-        curr_st = os.stat(self.abs_path)
-        if self.mtime != curr_st.mtime or self.size != curr_st.st_size:
+        """True if the file is gone, or (protected files) its size differs from registration. The modification time is
+        not compared: copies and moves between file systems change it without changing the file."""
+        try:
+            st = os.stat(self.abs_path)
+        except FileNotFoundError:
             return True
-        else:
-            return False
+        return self.protected and st.st_size != self.size
 
 
 class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of file records, but i am too lazy to resolve it
@@ -77,7 +78,7 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
             raise FileNotFoundError(
                 f"Given path for file registration doesnt exist: {path}"
             )
-        fh = FileBase(self.next_id, path)
+        fh = FileBase(self.next_id, path, protected)
         self.next_id += 1
         self.files[fh.fid] = fh
         self.tag_file(fh.fid, tags)
@@ -85,7 +86,7 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
 
     def unregister_file(self, fid: int, remove: bool = False):
         if fid not in self.files:
-            print(f"No file with ID: {fid} to remove")
+            logging.getLogger(__name__).warning(f"No file with ID: {fid} to remove")
             return
         file_tags = self.files[fid].tags
         for tag in file_tags:
@@ -142,4 +143,10 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
                 raise KeyError("One or more of requested IDs does not point to a file")
 
     def check_all_files(self) -> bool:
-        return any(f.changed() for f in self.files.values())
+        """True (and the files logged) if any registered file is missing or a protected one changed size."""
+        changed = [f.abs_path for f in self.files.values() if f.changed()]
+        if changed:
+            logging.getLogger(__name__).critical(
+                f"{len(changed)} registered files are missing or changed, e.g.: {', '.join(changed[:10])}"
+            )
+        return bool(changed)

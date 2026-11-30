@@ -20,6 +20,7 @@ from typing import List, Dict, Tuple
 
 from assmd import file_structure as fs
 from assmd import config as conf
+from assmd import sim_api as sa
 
 
 def check_submitit_output(
@@ -93,33 +94,23 @@ def verify_trajectory(
     traj_path: str, top_path: str, expected_frames: int
 ) -> Tuple[bool, str]:
     """
-    Verify if a trajectory file can be loaded and has correct number of frames.
+    The trajectory must hold exactly expected_frames frames (from the NetCDF header; through pytraj for other formats).
 
-    Args:
-        traj_path: Path to trajectory file
-        top_path: Path to topology file
-        expected_frames: Expected number of frames
+    The data are not read here: project_epoch reads them and rejects zero-filled frames. (A physically truncated NetCDF
+    file still reports all its frames, in its header and to pytraj, which returns the missing ones as zeros.)
 
     Returns:
         Tuple of (success_status, error_message)
     """
     try:
-        # Attempt to load trajectory
-        traj = pt.load(traj_path, top=top_path, stride=10)
-
-        # Check number of frames
-        n_frames = traj.n_frames
-        if n_frames != expected_frames / 10:
-            return False, f"Expected {expected_frames} frames, found {n_frames}"
-
-        # Basic sanity checks
-        if traj.n_atoms == 0:
-            return False, "Trajectory contains 0 atoms"
-
-        return True, ""
-
+        n_frames = sa.netcdf_frames(traj_path)
+        if n_frames is None:
+            n_frames = pt.iterload(traj_path, top=top_path).n_frames
     except Exception as e:
-        return False, f"Failed to load trajectory: {str(e)}"
+        return False, f"Failed to read trajectory: {str(e)}"
+    if n_frames != expected_frames:
+        return False, f"Expected {expected_frames} frames, found {n_frames}"
+    return True, ""
 
 
 def validate_simulation_directories(
@@ -168,6 +159,8 @@ def validate_simulation_directories(
             dir_results["errors"].append(
                 f"Missing required files: {', '.join(missing)}"
             )
+            results["details"]["simulations"][seed_num] = dir_results
+            results["overall_success"] = False
             continue
 
         # register the production files (they are registered already if the epoch is processed again after a restart)
@@ -350,16 +343,23 @@ def validateEpoch(workspace, config, epoch_num, prod_num_frames, submitit_result
     return True
 
 
+# uniq_sort computes pairwise differences for this many matrix elements at a time (float64: 1 GiB, ~2 GiB peak)
+UNIQ_SORT_BLOCK = 2**27
+
+
 def uniq_sort(array):
+    """Row indices of array (frames x dihedrals) by decreasing average Euclidean distance to the other rows."""
     n = array.shape[0]
     if n == 1:
         return [0]  # a list, so that `* mult` below repeats it (np.array([0]) * mult stayed one element)
     if n == 0:
         return np.array([])
-    diff = array[:, None, :] - array[None, :, :]
-    dist_matrix = np.linalg.norm(diff, axis=-1)
-    np.fill_diagonal(dist_matrix, 0)
-    avg_distances = np.sum(dist_matrix, axis=1) / (n - 1)
+    # blocks of rows keep memory bounded for big microstates (all rows at once need 2 * n^2 * dims * 8 bytes)
+    rows = max(1, UNIQ_SORT_BLOCK // (n * array.shape[1]))
+    avg_distances = np.empty(n)
+    for start in range(0, n, rows):
+        diff = array[start : start + rows, None, :] - array[None, :, :]
+        avg_distances[start : start + rows] = np.sum(np.linalg.norm(diff, axis=-1), axis=1) / (n - 1)
     sorted_idx = np.argsort(avg_distances)[::-1]
     return list(sorted_idx)
 
@@ -440,6 +440,13 @@ def project_epoch(config, workspace, epoch_num, project, project_protein):
         )
         logger.debug(f"projecting {crds.abs_path} with topology {topo.abs_path}")
         traj = pt.load(crds.abs_path, top=topo.abs_path, stride=PROJECTION_STRIDE)
+        expected = len(range(0, config.general.prod_num_frames, PROJECTION_STRIDE))
+        zero_frames = sum(1 for frame in traj.xyz if not frame.any())
+        if traj.n_frames != expected or zero_frames:
+            raise RuntimeError(
+                f"{crds.abs_path}: read {traj.n_frames} frames with stride {PROJECTION_STRIDE} (expected {expected}), "
+                f"{zero_frames} of them all zero (a truncated file reads as zeros)"
+            )
         arrays = {"prod_projection.npy": project(traj), "dihedrals.npy": project_protein(traj)}
         del traj
         gc.collect()
@@ -683,7 +690,8 @@ def processSimulations(
     submitit_results,
     epoch_num: int,
 ):
-    """The processing job of one epoch. Returns the updated workspace (-1 if the epoch's files are not valid)."""
+    """The processing job of one epoch. Returns the updated workspace; raises if the epoch's outputs are not valid
+    (then nothing has been selected or written and the epoch can be processed again from its postsim checkpoint)."""
     logging.basicConfig(
         level=logging.DEBUG,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -695,7 +703,7 @@ def processSimulations(
     if not validateEpoch(
         workspace, config, epoch_num, config.general.prod_num_frames, submitit_results
     ):
-        return -1
+        raise RuntimeError(f"Simulation outputs of epoch {epoch_num} are not valid (see the CRITICAL lines of the log)")
 
     project = load_projection(
         workspace.get_files(workspace.get_files_by_tags("projection")).abs_path, "projectTrajectory"
@@ -722,10 +730,6 @@ def processSimulations(
     write_respawns(config, workspace, epoch_num, frame_selection, project)
 
     if workspace.check_all_files():
-        logger.critical(
-            f"File incosistencies after seed preparation after run of epoch {epoch_num}"
-        )
-        return -1
-    else:
-        logger.info(f"post-processing of epoch {epoch_num} was completed successfuly")
-        return workspace
+        raise RuntimeError(f"File inconsistencies after the respawns of epoch {epoch_num} were written")
+    logger.info(f"post-processing of epoch {epoch_num} was completed successfuly")
+    return workspace

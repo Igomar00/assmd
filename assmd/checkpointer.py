@@ -6,11 +6,12 @@ checkpointer system for assmd
 
 @author: igor
 """
+import os
+import re
 import sys
 import time
 import pickle
 import logging
-import os
 from assmd import config as conf
 from assmd import file_structure as fs
 from assmd import adaptive_processing as ap
@@ -87,6 +88,13 @@ def resume_from_checkpoint(chkpoint: Checkpoint):
     if stage == "processed":
         ws.prepare_epoch_run(config, workspace, epoch_num + 1)
         return epoch_num + 1, config, workspace
+
+
+def seed_order(name):
+    """Sort key of run / respawn folders: the seed number in the name (seed_<k>, e<E>s<k>_...), so that recovery numbers
+    the seeds as the sampler did (plain name order puts seed_10 before seed_2)."""
+    m = re.match(r"(?:seed_|e\d+s)(\d+)", name)
+    return (int(m.group(1)), name) if m else (float("inf"), name)
 
 
 def detect_epoch_state(
@@ -309,7 +317,8 @@ def recover_workspace(
                     d
                     for d in os.listdir(respawn_dir)
                     if os.path.isdir(os.path.join(respawn_dir, d))
-                ]
+                ],
+                key=seed_order,
             )
 
             for seed_idx, seed_dir_name in enumerate(seed_dirs):
@@ -348,7 +357,8 @@ def recover_workspace(
                     d
                     for d in os.listdir(runs_dir)
                     if os.path.isdir(os.path.join(runs_dir, d))
-                ]
+                ],
+                key=seed_order,
             )
 
             for seed_idx, run_dir_name in enumerate(run_dirs):

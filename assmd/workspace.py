@@ -9,79 +9,45 @@ import os
 import sys
 import shutil
 import logging
+import numpy as np
 import pytraj as pt
 
 from assmd import file_structure as fs
 from assmd import config as conf
+from assmd import adaptive_processing as ap
+from assmd import sim_api as sa
 
 
-def test_coords_and_project(tops, crds, proj_function):
+def test_coords_and_project(tops, crds, proj_function, protein_proj_function):
+    """Pre-flight check at initialisation, before any GPU job: every seed loads with its topology, and both projection
+    files load (as the processing job loads them) and give one finite row per seed, the same width for every seed."""
     logger = logging.getLogger(__name__)
     try:
-        with open(proj_function, "r") as f:
-            exec(f.read(), globals())
-    except SyntaxError as e:
-        logger.critical(f"Syntax error in the code: {e}")
-        logger.critical(f"Line number: {e.lineno}")
-        logger.critical(f"Text: {e.text}")
-        logger.critical(f"Offset: {e.offset}")
-        sys.exit(1)
-    except NameError as e:
-        logger.critical(f"Name error (undefined variable): {e}")
-        sys.exit(1)
+        functions = {
+            "projectTrajectory": ap.load_projection(proj_function, "projectTrajectory"),
+            "proteinProjection": ap.load_projection(protein_proj_function, "proteinProjection"),
+        }
     except Exception as e:
-        logger.critical(f"Other error occurred: {type(e).__name__}")
-        logger.critical(f"Error message: {str(e)}")
+        logger.critical(f"Cannot load the projection functions: {type(e).__name__}: {e}")
         sys.exit(1)
-
-    try:
-        with open(proj_function2, "r") as f:
-            exec(f.read(), globals())
-    except SyntaxError as e:
-        logger.critical(f"Syntax error in the code: {e}")
-        logger.critical(f"Line number: {e.lineno}")
-        logger.critical(f"Text: {e.text}")
-        logger.critical(f"Offset: {e.offset}")
-        sys.exit(1)
-    except NameError as e:
-        logger.critical(f"Name error (undefined variable): {e}")
-        sys.exit(1)
-    except Exception as e:
-        logger.critical(f"Other error occurred: {type(e).__name__}")
-        logger.critical(f"Error message: {str(e)}")
-        sys.exit(1)
-
     failed = False
-    for i, seed in enumerate(zip(tops, crds)):
-        result = None
+    widths = {name: set() for name in functions}
+    for i, (top, crd) in enumerate(zip(tops, crds)):
         try:
-            traj = pt.load(seed[1], top=seed[0])
-        except Exception:
-            logger.critical(f"failed to load init files for seed {i}")
-            failed = True
-        try:
-            result = projectTrajectory(traj)
+            traj = pt.load(crd, top=top)
+            for name, function in functions.items():
+                row = np.asarray(function(traj))
+                if row.ndim != 2 or row.shape[0] != 1 or not np.all(np.isfinite(row)):
+                    raise ValueError(f"{name} returned shape {row.shape}, expected one finite row")
+                widths[name].add(row.shape[1])
         except Exception as e:
-            logger.critical(f"Projection function failed on seed {i} with error {e}")
+            logger.critical(f"seed {i} ({crd}): {type(e).__name__}: {e}")
             failed = True
-        if result is not None:
-            logger.debug(f"seed {i} resulted in projection")
-            logger.debug(str(result))
-            result = None
-        try:
-            traj = pt.load(seed[1], top=seed[0])
-        except Exception:
-            logger.critical(f"failed to load init files for seed {i}")
+    for name, w in widths.items():
+        if len(w) > 1:
+            logger.critical(f"{name} gives different numbers of features for different seeds: {sorted(w)}")
             failed = True
-        try:
-            result = proteinProjection(traj)
-        except Exception as e:
-            logger.critical(f"Projection function failed on seed {i} with error {e}")
-            failed = True
-        if result is not None:
-            logger.debug(f"seed {i} resulted in projection")
-            logger.debug(str(result))
-
+        logger.info(f"pre-flight check: {name} gives {sorted(w)} features per frame")
     if failed:
         logger.critical("Input files verification failed - quitting")
         sys.exit(1)
@@ -116,19 +82,20 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
             "Number of topologies and coordinates in not in agreement - cant continue"
         )
         sys.exit(1)
+    frames = sa.expected_frames(config.general.prod_config_path)
+    if frames is not None and frames != config.general.prod_num_frames:
+        logger.critical(
+            f"prod_num_frames is {config.general.prod_num_frames} but {config.general.prod_config_path} writes "
+            f"{frames} frames (nstlim // ntwx)"
+        )
+        sys.exit(1)
+    seeds = list(zip(config.init.seed_parm_paths, config.init.seed_paths))
+    if len(seeds) == 1:
+        seeds *= config.general.num_seeds  # one seed system, copied to every seed
     os.mkdir("epoch_0")
     workspace.add_file("epoch_0", tags=["epoch_0", "init_dir"])
     seed_info = []
-    for i, seed in enumerate(
-        zip(
-            (
-                config.init.seed_parm_paths
-                if len(config.init.seed_parm_paths) > 1
-                else config.init.seed_parm_paths * len(config.init.seed_paths)
-            ),
-            config.init.seed_paths,
-        )
-    ):
+    for i, seed in enumerate(seeds):
         seed_dir = os.path.join("epoch_0", f"seed_{i}")
         os.mkdir(seed_dir)
         workspace.add_file(seed_dir, tags=["epoch_0_dir", f"seed_dir_{i}"])
@@ -183,22 +150,14 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
 
     crds, tops = [], []
     for i in range(config.general.num_seeds):
-        tops.append(
-            workspace.files[
-                workspace.get_files_by_tags([f"seed_{i}", "topology"])
-            ].abs_path
-        )
-        crds.append(
-            workspace.files[
-                workspace.get_files_by_tags([f"seed_{i}", "coords"])
-            ].abs_path
-        )
-    # test_coords_and_project(
-    #    tops,
-    #    crds,
-    #    workspace.files[workspace.get_files_by_tags("projection")].abs_path,
-    #    workspace.files[workspace.get_files_by_tags("protein_projection")].abs_path,
-    # )
+        tops.append(workspace.get_files(workspace.get_files_by_tags([f"seed_{i}", "topology"])).abs_path)
+        crds.append(workspace.get_files(workspace.get_files_by_tags([f"seed_{i}", "coords"])).abs_path)
+    test_coords_and_project(
+        tops,
+        crds,
+        workspace.get_files(workspace.get_files_by_tags("projection")).abs_path,
+        workspace.get_files(workspace.get_files_by_tags("protein_projection")).abs_path,
+    )
 
     try:
         shutil.copyfile(config.general.prod_config_path, "prod.in")
