@@ -118,7 +118,7 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
         sys.exit(1)
     os.mkdir("epoch_0")
     workspace.add_file("epoch_0", tags=["epoch_0", "init_dir"])
-    seed_info = open(os.path.join("epoch_0", "seed_assignment.txt"), "w")
+    seed_info = []
     for i, seed in enumerate(
         zip(
             (
@@ -152,10 +152,9 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
         workspace.add_file(
             coords_file, tags=[f"seed_{i}", "coords", "epoch_0"], protected=True
         )
-        seed_info.write(
-            f"seed_{i}\n\t{seed[0]} -> {parm_file}\n\t{seed[1]} -> {coords_file}\n"
-        )
-    seed_info.close()
+        seed_info.append(f"seed_{i}\n\t{seed[0]} -> {parm_file}\n\t{seed[1]} -> {coords_file}\n")
+    with open(os.path.join("epoch_0", "seed_assignment.txt"), "w") as f:
+        f.writelines(seed_info)
     workspace.add_file(os.path.join("epoch_0", "seed_assignment.txt"), tags=["info"])
 
     try:
@@ -238,7 +237,7 @@ def prepare_epoch_run(
             ).filename,
         )
         os.mkdir(dname)
-        print(dname)
+        logging.getLogger(__name__).debug(f"run folder {dname}")
         workspace.add_file(dname, tags=[f"run_dir_epoch_{epoch_num}", f"run_seed_{i}"])
         topo = workspace.get_files(
             workspace.get_files_by_tags(
@@ -253,21 +252,18 @@ def prepare_epoch_run(
         coords = workspace.get_files(
             workspace.get_files_by_tags([f"epoch_{epoch_num-1}", f"seed_{i}", "coords"])
         )
-        if isinstance(coords, list):
-            print([x.abs_path for x in coords])
         fs.safe_copy(coords.abs_path, dname)
         workspace.add_file(
             os.path.join(dname, coords.filename),
             tags=[f"run_epoch_{epoch_num}", f"seed_{i}", "coords"],
         )
+        md_inputs = ["prod_config"]
         if config.general.pre_epoch_equil:
-            conf = workspace.get_files(workspace.get_files_by_tags("equil_config"))
-            fs.safe_copy(conf.abs_path, dname)
+            md_inputs.insert(0, "equil_config")
         if config.general.pre_epoch_heating:
-            conf = workspace.get_files(workspace.get_files_by_tags("heating_config"))
-            fs.safe_copy(conf.abs_path, dname)
-        conf = workspace.files[workspace.get_files_by_tags("prod_config")]
-        fs.safe_copy(conf.abs_path, dname)
+            md_inputs.insert(0, "heating_config")
+        for tag in md_inputs:
+            fs.safe_copy(workspace.get_files(workspace.get_files_by_tags(tag)).abs_path, dname)
 
     if workspace.check_all_files():
         logger = logging.getLogger(__name__)

@@ -11,13 +11,12 @@ import time
 import pickle
 import logging
 import os
-import submitit as submit
 from assmd import config as conf
 from assmd import file_structure as fs
 from assmd import adaptive_processing as ap
 from assmd import workspace as ws
+from assmd import sim_runner as sr
 from typing import Literal, Tuple, Optional
-from time import sleep
 
 
 class Checkpoint:
@@ -31,7 +30,7 @@ class Checkpoint:
         submit_results=None,
     ):
         if workspace.check_all_files():
-            print("Cant create checkpoint with corrupted workspace")
+            logging.getLogger(__name__).critical("Cant create checkpoint with corrupted workspace")
             sys.exit(1)
         self.time = time.asctime()
         self.log = log_path
@@ -48,10 +47,21 @@ class Checkpoint:
         with open(path, "wb") as fh:
             pickle.dump(self, fh, pickle.HIGHEST_PROTOCOL)
 
+    @staticmethod
     def load(filepath):
         with open(filepath, "rb") as fh:
             chpoint = pickle.load(fh)
         return chpoint
+
+
+def run_processing(config: conf.JobConfig, log_path, workspace, submitit_results, epoch_num):
+    """Run the processing of an epoch (adaptive_processing.processSimulations) as its own SLURM job and wait for it.
+    Returns what the job returns: the updated workspace."""
+    job = sr.processing_executor(config).submit(
+        ap.processSimulations, config, log_path, workspace, submitit_results, epoch_num
+    )
+    time.sleep(30)
+    return job.result()
 
 
 def resume_from_checkpoint(chkpoint: Checkpoint):
@@ -72,29 +82,7 @@ def resume_from_checkpoint(chkpoint: Checkpoint):
         return epoch_num, config, workspace
 
     if stage == "postsim":
-        parsing_executor = submit.AutoExecutor(folder=config.slurm_log_dir)
-        parsing_executor.update_parameters(
-            timeout_min=config.slurm_master.time,
-            tasks_per_node=1,
-            nodes=1,
-            slurm_partition=config.slurm_master.partition,
-            slurm_job_name=config.slurm_master.name,
-            cpus_per_task=config.slurm_master.ncpus,
-            mem_gb=config.slurm_master.memory_gb,
-            local_setup=config.slurm_master.setup_commands,
-            slurm_account=config.slurm_master.account,
-            slurm_setup=config.slurm_master.setup_commands,
-        )
-        job = parsing_executor.submit(
-            ap.processSimulations,
-            config,
-            chkpoint.log,
-            workspace,
-            chkpoint.submitit_results,
-            epoch_num,
-        )
-        sleep(20)
-        workspace = job.result()
+        workspace = run_processing(config, chkpoint.log, workspace, chkpoint.submitit_results, epoch_num)
         stage = "processed"
     if stage == "processed":
         ws.prepare_epoch_run(config, workspace, epoch_num + 1)

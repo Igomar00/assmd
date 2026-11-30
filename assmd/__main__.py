@@ -15,13 +15,11 @@ from time import sleep
 
 from assmd import config as conf
 from assmd import sim_runner as sr
-from assmd import adaptive_processing as ap
 from assmd import workspace as ws
 from assmd import checkpointer as chk
 
 
 def main():
-    print(sys.argv)
     parser = argparse.ArgumentParser(
         description="Run adaptive molecular dynamics simulation with configuration file.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -83,6 +81,7 @@ def main():
         handlers=[logging.FileHandler(log_path), logging.StreamHandler()],
     )
     logger = logging.getLogger(__name__)
+    logger.info(f"command line: {' '.join(sys.argv)}")
 
     if args.config:
         conf_file = args.config
@@ -132,8 +131,7 @@ def main():
         logger.info(
             f"Successfully recovered workspace. Epoch {start_epoch}, Stage: {stage}"
         )
-        sys.exit(0)
-        # else: stage == "presim", start_epoch is already set correctly
+        sys.exit(0)  # recovery only writes checkpoints; resume from them with --restart
 
     elif args.restart:
         chk_file = args.restart
@@ -147,20 +145,6 @@ def main():
         job_def.slurm_node.local_ssd = None if args.local_ssd.lower() == "off" else args.local_ssd
     logger.info(f"Node-local SSD for bundle jobs (local_ssd): {sr.local_ssd(job_def) or 'off'}")
 
-    parsing_executor = submit.AutoExecutor(folder=job_def.slurm_log_dir)
-    parsing_executor.update_parameters(
-        timeout_min=job_def.slurm_master.time,
-        tasks_per_node=1,
-        nodes=1,
-        slurm_partition=job_def.slurm_master.partition,
-        slurm_job_name=job_def.slurm_master.name,
-        cpus_per_task=job_def.slurm_master.ncpus,
-        mem_gb=job_def.slurm_master.memory_gb,
-        local_setup=job_def.slurm_master.setup_commands,
-        slurm_account=job_def.slurm_master.account,
-        slurm_setup=job_def.slurm_master.setup_commands,
-    )
-
     for epoch_num in range(start_epoch, job_def.general.num_epoch + 1):
         chkpoint = chk.Checkpoint(log_path, job_def, workspace, epoch_num, "presim")
         chkpoint.save()
@@ -169,16 +153,9 @@ def main():
             log_path, job_def, workspace, epoch_num, "postsim", job_results
         )
         chkpoint.save()
-        # print(len(workspace.files.keys()))
-        job = parsing_executor.submit(
-            ap.processSimulations, job_def, log_path, workspace, job_results, epoch_num
-        )
-        # print(len(workspace.files.keys()))
-        sleep(30)
-        workspace = job.result()
+        workspace = chk.run_processing(job_def, log_path, workspace, job_results, epoch_num)
         chkpoint = chk.Checkpoint(log_path, job_def, workspace, epoch_num, "processed")
         chkpoint.save()
-        # print(len(workspace.files.keys()))
         if epoch_num != job_def.general.num_epoch:
             logger.info(f"preparing run files for epoch {epoch_num+1}")
             ws.prepare_epoch_run(job_def, workspace, epoch_num + 1)

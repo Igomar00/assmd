@@ -8,7 +8,6 @@ Dataclases for file menagement in adaptive sampling protocol
 import os
 import shutil
 import time
-from numpy import any
 from typing import Literal
 
 
@@ -143,7 +142,4 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
                 raise KeyError("One or more of requested IDs does not point to a file")
 
     def check_all_files(self) -> bool:
-        state = []
-        for fid in self.files:
-            state.append(self.files[fid].changed())
-        return any(state)
+        return any(f.changed() for f in self.files.values())

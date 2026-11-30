@@ -2,21 +2,21 @@
 # -*- coding: utf-8 -*-
 """
 Created on Thu Mar 27 10:44:02 2025
-
+Adaptive step of assmd, run as one processing job after every epoch: validate the epoch's simulations, project them,
+build the ligand MSM, choose the respawn frames of the next epoch and write them out.
 @author: igor
 """
 
 import os
 import gc
-import time
 import logging
 import glob
 import pickle
+import subprocess
 import numpy as np
 import deeptime as dt
 import pytraj as pt
 from typing import List, Dict, Tuple
-import subprocess
 
 from assmd import file_structure as fs
 from assmd import config as conf
@@ -51,10 +51,7 @@ def find_simulation_files(
     workspace: fs.AdaptiveWorkplace, seed_num, epoch_num
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """
-    Find essential simulation files in a directory.
-
-    Args:
-        sim_dir: Path to simulation directory
+    Find the production files of one run (log, restart, trajectory, topology) in its run folder.
 
     Returns:
         Tuple of (found_files, missing_files) where each is a dictionary:
@@ -133,10 +130,9 @@ def validate_simulation_directories(
     submitit_results: List[Tuple[int, str]],
 ) -> Dict:
     """
-    Validate multiple simulation directories.
+    Validate the run folders of one epoch and register their production files.
 
     Args:
-        sim_dirs: List of simulation directory paths
         expected_frames: Expected number of frames in trajectories
         submitit_results: List of (exit_code, command) tuples from launch_md
 
@@ -174,35 +170,13 @@ def validate_simulation_directories(
             )
             continue
 
-        # register found files
-        # not do that if they exists in registry due to restart
-        try:
-            workspace.get_files_by_tags(
-                [f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"]
-            )
-        except Exception:
-            workspace.add_file(
-                    files[0]["log"],
-                    tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"],
-            )
-        try:
-            workspace.get_files_by_tags(
-                [f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"]
-            )
-        except Exception:
-            workspace.add_file(
-                    files[0]["traj"],
-                    tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"],
-            )
-        try:
-            workspace.get_files_by_tags(
-                [f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"]
-            )
-        except Exception:
-            workspace.add_file(
-                    files[0]["coords"],
-                    tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"],
-            )
+        # register the production files (they are registered already if the epoch is processed again after a restart)
+        for key, tag in (("log", "prod_log"), ("traj", "prod_traj"), ("coords", "prod_restart")):
+            tags = [f"seed_{seed_num}", f"run_epoch_{epoch_num}", tag]
+            try:
+                workspace.get_files_by_tags(tags)
+            except RuntimeError:
+                workspace.add_file(files[0][key], tags=tags)
 
         # Check trajectory
         traj_success, traj_error = verify_trajectory(
@@ -271,8 +245,8 @@ def extract_high_probability_indices(
 
                 # If all microstates are assigned, we might need to relax the constraint
                 if np.all(probs < 0):
-                    print(
-                        f"Warning: All microstates already assigned. Macrostate {macrostate} "
+                    logging.getLogger(__name__).warning(
+                        f"All microstates already assigned. Macrostate {macrostate} "
                         "will use a microstate already assigned to another macrostate."
                     )
                     # Reset probabilities to original values
@@ -331,20 +305,14 @@ def getNumMicrostates(numFrames):  # adapted from HTMD
     return K
 
 
-def getNumMacrostates(config: conf.JobConfig, data, num_micro):  # adapted from HTMD
-    """Heuristic for calculating the number of macrostates for the Markov model"""
+def getNumMacrostates(config: conf.JobConfig, msm, num_micro):  # adapted from HTMD
+    """Heuristic for the number of macrostates: num_macro (at most half the microstates when there are few), limited to
+    the number of implied timescales (among the slowest num_macro) longer than the lag time, and to num_seeds."""
     macronum = config.ligand_model.num_macro
     if num_micro < macronum:
         macronum = int(np.ceil(num_micro / 2))
     # Calculating how many timescales are above the lag time to limit number of macrostates
-    counts = dt.markov.TransitionCountEstimator(
-        config.ligand_model.markov_lag, "sliding"
-    ).fit_fetch(data)
-    model = dt.markov.msm.MaximumLikelihoodMSM(
-        allow_disconnected=False, use_lcc=False
-    ).fit_fetch(counts.submodel_largest())
-    its_data = dt.util.validation.implied_timescales(model, n_its=macronum)
-    timesc = its_data._its
+    timesc = msm.timescales(k=macronum)
     macronum = min(
         np.sum(timesc > config.ligand_model.markov_lag), config.general.num_seeds
     )
@@ -450,111 +418,80 @@ def check_respawn_frame(crd_path, topo_path, expected_row, projection_fn, tol=RE
     return max_diff
 
 
-def processSimulations(
-    config: conf.JobConfig,
-    log_path: str,
-    workspace: fs.AdaptiveWorkplace,
-    submitit_results,
-    epoch_num: int,
-):
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        handlers=[logging.FileHandler(log_path), logging.StreamHandler()],
-    )
+def load_projection(path, name):
+    """The function `name` defined in a user projection file. The file runs with this module's globals available, as
+    it always did (the protein projection files use np and pt without importing them)."""
+    namespace = dict(globals())
+    with open(path, "r") as f:
+        exec(f.read(), namespace)
+    return namespace[name]
 
+
+def project_epoch(config, workspace, epoch_num, project, project_protein):
+    """Project every production trajectory of the epoch (loaded with PROJECTION_STRIDE) with the ligand and the protein
+    projection functions; save prod_projection.npy and dihedrals.npy in its run folder and register them."""
     logger = logging.getLogger(__name__)
-    os.chdir(config.working_dir)
-
-    if not validateEpoch(
-        workspace, config, epoch_num, config.general.prod_num_frames, submitit_results
-    ):
-        return -1
-
-    # load projection function
-    with open(
-        workspace.get_files(workspace.get_files_by_tags("projection")).abs_path, "r"
-    ) as f:
-        exec(f.read(), globals())
-        # load projection function
-    with open(
-        workspace.get_files(workspace.get_files_by_tags("protein_projection")).abs_path,
-        "r",
-    ) as f:
-        exec(f.read(), globals())
-
-    # for each seed in epoch
     for i in range(config.general.num_seeds):
-        # load prod trajectory (which may be stripped)
         topo = workspace.get_files(
-            workspace.get_files_by_tags(
-                [f"run_epoch_{epoch_num}", f"seed_{i}", "topology"]
-            )
+            workspace.get_files_by_tags([f"run_epoch_{epoch_num}", f"seed_{i}", "topology"])
         )
         crds = workspace.get_files(
-            workspace.get_files_by_tags(
-                [f"seed_{i}", f"run_epoch_{epoch_num}", "prod_traj"]
-            )
+            workspace.get_files_by_tags([f"seed_{i}", f"run_epoch_{epoch_num}", "prod_traj"])
         )
-        print(topo)
-        print(crds)
+        logger.debug(f"projecting {crds.abs_path} with topology {topo.abs_path}")
         traj = pt.load(crds.abs_path, top=topo.abs_path, stride=PROJECTION_STRIDE)
-        # project trajectory
-        projected_traj = projectTrajectory(traj)
-        protein_dih_projection = proteinProjection(traj)
-
+        arrays = {"prod_projection.npy": project(traj), "dihedrals.npy": project_protein(traj)}
         del traj
         gc.collect()
-        # save timeseries
         run_dir = workspace.get_files(
             workspace.get_files_by_tags([f"run_dir_epoch_{epoch_num}", f"run_seed_{i}"])
         )
-        arr_path = os.path.join(run_dir.abs_path, "prod_projection.npy")
-        np.save(arr_path, projected_traj, allow_pickle=False)
-        workspace.add_file(
-            arr_path, tags=[f"seed_{i}", f"run_epoch_{epoch_num}", "prod_projection"]
-        )
-        arr_path = os.path.join(run_dir.abs_path, "dihedrals.npy")
-        np.save(arr_path, protein_dih_projection, allow_pickle=False)
-        workspace.add_file(
-            arr_path,
-            tags=[f"seed_{i}", f"run_epoch_{epoch_num}", "dihedral_projection"],
-        )
-        time.sleep(1)
-        del projected_traj
-        del protein_dih_projection
+        for fname, tag in (("prod_projection.npy", "prod_projection"), ("dihedrals.npy", "dihedral_projection")):
+            arr_path = os.path.join(run_dir.abs_path, fname)
+            np.save(arr_path, arrays[fname], allow_pickle=False)
+            workspace.add_file(arr_path, tags=[f"seed_{i}", f"run_epoch_{epoch_num}", tag])
+        del arrays
         gc.collect()
     logger.info(f"Success in projection of epoch {epoch_num} trajectories")
-    # load all projections and also dihedral projection
-    featurized_trajs = []
+
+
+def load_features(config, workspace, epoch_num, tag):
+    """(run folder, array) of every run of epochs 1..epoch_num, epoch by epoch, seed by seed.
+    tag: 'prod_projection' (ligand features) or 'dihedral_projection' (protein dihedrals)."""
+    features = []
     for e in range(1, epoch_num + 1):
         for i in range(config.general.num_seeds):
             arr_path = workspace.get_files(
-                workspace.get_files_by_tags(
-                    [f"seed_{i}", f"run_epoch_{e}", "prod_projection"]
-                )
+                workspace.get_files_by_tags([f"seed_{i}", f"run_epoch_{e}", tag])
             )
-            array = np.load(arr_path.abs_path)
             parent_dir = workspace.get_files(
                 workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])
             ).abs_path
-            featurized_trajs.append((parent_dir, array))
-    logger.info(f"Loaded {len(featurized_trajs)} timeseries for model construction")
+            features.append((parent_dir, np.load(arr_path.abs_path)))
+    return features
 
+
+def build_msm(config, trajs, epoch_num):
+    """tICA (if do_tica) -> mini-batch k-means microstates -> MSM on the largest connected set -> PCCA+ macrostates.
+
+    trajs: one feature array per run (frames x features). Saves epoch_<N>_MSM.dump and epoch_<N>_coarse_MSM.dump in the
+    working directory. Returns (msm, coarse_msm, num_micro, microstates): num_micro is the number of k-means clusters,
+    microstates the cluster of every frame of all runs concatenated in the order of trajs."""
+    logger = logging.getLogger(__name__)
+    lengths = [len(t) for t in trajs]
     if config.ligand_model.do_tica:
         tica = dt.decomposition.TICA(
             lagtime=config.ligand_model.ticalag, var_cutoff=0.95
         )
-        processed_trajs = tica.fit_transform([x[1] for x in featurized_trajs])
-        processed_trajs = [(x[0], y) for x, y in zip(featurized_trajs, processed_trajs)]
+        trajs = tica.fit_transform(trajs)
         logger.info(
-            f"tICA with lagtime {config.ligand_model.ticalag} and {np.shape(processed_trajs[0][1])[1]} dims explained 95% variance"
+            f"tICA with lagtime {config.ligand_model.ticalag} and {np.shape(trajs[0])[1]} dims explained 95% variance"
         )
-    del featurized_trajs
-    gc.collect()
 
     # microstate clustering with kmeansminibatch
-    concatenated_trajs = np.concatenate([x[1] for x in processed_trajs])
+    concatenated_trajs = np.concatenate(trajs)
+    del trajs
+    gc.collect()
     if config.ligand_model.num_micro == -1:
         num_micro = getNumMicrostates(np.shape(concatenated_trajs)[0])
     else:
@@ -564,90 +501,61 @@ def processSimulations(
         num_micro, n_jobs=config.slurm_master.ncpus
     )
     logger.info(f"Discretized trajectories into {num_micro} microstates")
-    concatenated_microstates = clusterer.fit_transform(concatenated_trajs)
-    microstate_trajs = []
-    lastpos = 0
-    for traj in processed_trajs:
-        fpos = lastpos + len(traj[1])
-        microstate_trajs.append((traj[0], concatenated_microstates[lastpos:fpos]))
-        lastpos = fpos
-    del processed_trajs
+    microstates = clusterer.fit_transform(concatenated_trajs)
+    del concatenated_trajs
     gc.collect()
-    counts = dt.markov.TransitionCountEstimator(
+    counts_model = dt.markov.TransitionCountEstimator(
         lagtime=config.ligand_model.markov_lag, count_mode="sliding"
-    )
-    counts_model = counts.fit_fetch([x[1] for x in microstate_trajs])
-    sets = counts_model.connected_sets()
-    submodels_size = [len(x) for x in sets]
+    ).fit_fetch(np.split(microstates, np.cumsum(lengths)[:-1]))
     logger.info("Microstate populations of connected sets:")
-    for x in submodels_size:
+    for x in [len(s) for s in counts_model.connected_sets()]:
         if x / num_micro * 100 > 5.0:
             logger.info(f"{x} : {x/num_micro * 100}%")
-        else:
-            pass
     msm = dt.markov.msm.MaximumLikelihoodMSM(
         allow_disconnected=False, use_lcc=False
     ).fit_fetch(counts_model.submodel_largest())
     # dump msm to pickle, no need to register
-    dump_path = os.path.join(config.working_dir, f"epoch_{epoch_num}_MSM.dump")
-    with open(dump_path, "wb") as fh:
+    with open(os.path.join(config.working_dir, f"epoch_{epoch_num}_MSM.dump"), "wb") as fh:
         pickle.dump(msm, fh)
 
-    num_macro = getNumMacrostates(config, [x[1] for x in microstate_trajs], num_micro)
+    num_macro = getNumMacrostates(config, msm, num_micro)
     logger.info(f"Building MSM with {num_macro} metastable states")
     coarse_msm = msm.pcca(num_macro)
-    micronum = len(msm.count_model.state_symbols)
     # dump msm coarse to pickle, no need to register
-    dump_path = os.path.join(config.working_dir, f"epoch_{epoch_num}_coarse_MSM.dump")
-    with open(dump_path, "wb") as fh:
+    with open(os.path.join(config.working_dir, f"epoch_{epoch_num}_coarse_MSM.dump"), "wb") as fh:
         pickle.dump(coarse_msm, fh)
 
     logger.info(
-        f"Largest connected submodel contains {micronum} microstates out of {num_micro} indentified"
+        f"Largest connected submodel contains {len(msm.count_model.state_symbols)} microstates out of {num_micro} "
+        "indentified"
     )
     logger.debug(f"len of assigment matrix {len(coarse_msm.assignments)}")
-
     logger.debug(
         f"stationary distribution of pcca model is: {[str(x) for x in coarse_msm.coarse_grained_stationary_probability]}"
     )
+    return msm, coarse_msm, num_micro, microstates
 
-    res = np.zeros(num_macro)
-    microvalue = np.ones(micronum)
-    for i in range(len(microvalue)):
-        macro = coarse_msm.assignments[i]
-        res[macro] = res[macro] + microvalue[i]
-        # discriminate agains poorly defined microstates
 
-    nMicroPerMacro = res
-    N = np.zeros(num_micro)
-    for frame in concatenated_microstates:
-        N[frame] = N[frame] + 1
-    microvalue = N[msm.count_model.state_symbols]
+def respawn_counts(config, msm, coarse_msm, num_micro, microstates):
+    """Number of respawns of every microstate (array over all num_micro k-means labels) and, for the log, the macrostate
+    of every core microstate (-1 for the others).
 
-    res = np.zeros(num_macro)
-    for i in range(len(microvalue)):
-        macro = coarse_msm.assignments[i]
-        res[macro] = res[macro] + microvalue[i]
-    try:
-        p_i = 1 / res
-    except ZeroDivisionError:
-        p_i = 1 / (res + 0.000001)
-
-    p_i = p_i / nMicroPerMacro
-    logger.debug(f"final p_i for msm : {p_i}")
-    respawn_weights = p_i[coarse_msm.assignments]
-
-    labeled_statelist = []
-    for traj in microstate_trajs:
-        # (source, microstate, frame IS 0-indexed)
-        labeled_statelist += [(traj[0], x, i) for i, x in enumerate(traj[1])]
-
-    # restrict microstates to active set??
-
-    # get spawn frames
-
-    # possibly mapping of spawncounts to original microstate labels might be necessary
+    A microstate's weight is 1 / (frames in its macrostate) divided by the number of microstates in that macrostate
+    (crisp PCCA+ assignment), so every macrostate gets weight 1 / its frame count. The num_seeds respawns are drawn
+    from the core set (see get_assigned_microstates)."""
+    logger = logging.getLogger(__name__)
     active_set = msm.count_model.state_symbols
+    assignments = coarse_msm.assignments
+    num_macro = coarse_msm.memberships.shape[1]
+    n_micro_per_macro = np.bincount(assignments, minlength=num_macro).astype(float)
+    frames = np.bincount(microstates, minlength=num_micro).astype(float)[active_set]
+    frames_per_macro = np.bincount(assignments, weights=frames, minlength=num_macro)
+    with np.errstate(divide="ignore"):  # a macrostate without crisp microstates gets inf; no microstate uses it
+        p_i = 1 / frames_per_macro
+        p_i = p_i / n_micro_per_macro
+    logger.debug(f"final p_i for msm : {p_i}")
+    respawn_weights = p_i[assignments]
+
     memberships = coarse_msm.memberships
     logger.debug(f"memberships array: {np.shape(memberships)}")
     logger.info(
@@ -664,35 +572,28 @@ def processSimulations(
     spawncounts_mapped = np.zeros(num_micro)
     spawncounts_mapped[core_set] = spawncounts
     assignments_mapped = np.ones(num_micro) * -1
-    assignments_mapped[core_set] = coarse_msm.assignments[core_idx]
+    assignments_mapped[core_set] = assignments[core_idx]
+    return spawncounts_mapped, assignments_mapped
 
-    dihedral_trajs = {}
-    for e in range(1, epoch_num + 1):
-        for i in range(config.general.num_seeds):
-            arr_path = workspace.get_files(
-                workspace.get_files_by_tags(
-                    [f"seed_{i}", f"run_epoch_{e}", "dihedral_projection"]
-                )
-            )
-            array = np.load(arr_path.abs_path)
-            parent_dir = workspace.get_files(
-                workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])
-            ).abs_path
-            dihedral_trajs[parent_dir] = array
+
+def select_frames(spawncounts, microstates, run_dirs, lengths, dihedral_trajs, assignments_mapped):
+    """The frames to respawn from, as (run folder, microstate, frame index in the strided trajectory).
+
+    For every microstate with n > 0 respawns: its n frames whose protein dihedrals are farthest, on average, from those
+    of the microstate's other frames (uniq_sort); if the microstate has fewer than n frames they repeat."""
+    logger = logging.getLogger(__name__)
+    labeled_statelist = []  # (source, microstate, frame IS 0-indexed) of every frame, in the order of microstates
+    start = 0
+    for run_dir, n in zip(run_dirs, lengths):
+        labeled_statelist += [(run_dir, x, i) for i, x in enumerate(microstates[start : start + n])]
+        start += n
 
     frame_selection = []
-    # list to be populated by (source, microstate, frame 0-indexed )
-    stateidx = np.where(spawncounts_mapped > 0)[0]
     logger.info("Selecting respawn frames:")
-    for state in stateidx:
-        to_sample = int(spawncounts_mapped[state])
-        microstate_tuples_idx = np.where(concatenated_microstates == state)[0]
-        microstate_tuples = [labeled_statelist[x] for x in microstate_tuples_idx]
-        dihedral_data = []
-        for tup in microstate_tuples:
-            dihs = dihedral_trajs[tup[0]][tup[2]]
-            dihedral_data.append(dihs)
-        dihedral_data = np.row_stack(dihedral_data)
+    for state in np.where(spawncounts > 0)[0]:
+        to_sample = int(spawncounts[state])
+        microstate_tuples = [labeled_statelist[x] for x in np.where(microstates == state)[0]]
+        dihedral_data = np.vstack([dihedral_trajs[tup[0]][tup[2]] for tup in microstate_tuples])
         uniq_sorted_idx = uniq_sort(dihedral_data)
         if len(uniq_sorted_idx) >= to_sample:
             selected_idx = uniq_sorted_idx[:to_sample]
@@ -701,8 +602,7 @@ def processSimulations(
                 f"population of microstate {state} is too small to cover given respawn value, respawn conformation will repeat"
             )
             mult = int(np.ceil((to_sample / len(uniq_sorted_idx))))
-            uniq_sorted_idx_mult = uniq_sorted_idx * mult
-            selected_idx = uniq_sorted_idx_mult[:to_sample]
+            selected_idx = (uniq_sorted_idx * mult)[:to_sample]
         for idx in selected_idx:
             frame = microstate_tuples[idx]
             logger.info(f"Selected frame {frame[2]} from simulation {frame[0]}")
@@ -712,16 +612,20 @@ def processSimulations(
             frame_selection.append(frame)
         del dihedral_data
         gc.collect()
-    del dihedral_trajs
-    gc.collect()
+    return frame_selection
+
+
+def write_respawns(config, workspace, epoch_num, frame_selection, project):
+    """epoch_<N>_respawn/<name>/{topology, selected_respawn.rst} for every selected frame, cut from the source's
+    full-solvent trajectory and checked against the projection row it was selected from (check_respawn_frame).
+    Names: e<N+1>s<k>_<source core name>_f<frame>m<microstate>; k counts in source order (epoch, seed), then in
+    selection order."""
+    logger = logging.getLogger(__name__)
     respawn_by_source_sim = {}
     for frame in frame_selection:
-        if frame[0] not in respawn_by_source_sim:
-            respawn_by_source_sim[frame[0]] = []
-        respawn_by_source_sim[frame[0]].append(frame)
+        respawn_by_source_sim.setdefault(frame[0], []).append(frame)
 
-    os.chdir(config.working_dir)
-    respawn_root = f"epoch_{epoch_num}_respawn"
+    respawn_root = os.path.join(config.working_dir, f"epoch_{epoch_num}_respawn")
     os.mkdir(respawn_root)
     workspace.add_file(respawn_root, tags=[f"epoch_{epoch_num}", "init_dir"])
 
@@ -731,73 +635,91 @@ def processSimulations(
             respawn_dir = workspace.get_files(
                 workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])
             )
-            if respawn_dir.abs_path in respawn_by_source_sim:
-                topo = workspace.get_files(
-                    workspace.get_files_by_tags(
-                        [f"run_epoch_{e}", f"seed_{i}", "topology"]
-                    )
+            if respawn_dir.abs_path not in respawn_by_source_sim:
+                continue
+            topo = workspace.get_files(
+                workspace.get_files_by_tags([f"run_epoch_{e}", f"seed_{i}", "topology"])
+            )
+            traj = workspace.get_files(
+                workspace.get_files_by_tags([f"run_epoch_{e}", f"seed_{i}", "prod_traj"])
+            )
+            # projection rows the frames were selected from (same seed / epoch tags)
+            source_projection = np.load(
+                workspace.get_files(
+                    workspace.get_files_by_tags([f"seed_{i}", f"run_epoch_{e}", "prod_projection"])
+                ).abs_path
+            )
+            name_parts = respawn_dir.filename.split("_")
+            core_name = name_parts[0] + name_parts[-1]
+            for frame in respawn_by_source_sim[respawn_dir.abs_path]:
+                logger.debug(f"respawn from {frame}")
+                dir_name = "_".join([f"e{epoch_num+1}s{seed_num}", core_name, f"f{frame[2]}m{frame[1]}"])
+                dir_path = os.path.join(respawn_root, dir_name)
+                os.mkdir(dir_path)
+                workspace.add_file(dir_path, tags=[f"epoch_{epoch_num}_dir", f"seed_dir_{seed_num}"])
+                fs.safe_copy(topo.abs_path, dir_path)
+                workspace.add_file(
+                    os.path.join(dir_path, topo.filename),
+                    tags=["topology", f"seed_{seed_num}", f"epoch_{epoch_num}"],
                 )
-                traj = workspace.get_files(
-                    workspace.get_files_by_tags(
-                        [f"run_epoch_{e}", f"seed_{i}", "prod_traj"]
-                    )
+
+                # Extract the selected frame (strided index frame[2]) and check it
+                crd_path = os.path.join(dir_path, "selected_respawn.rst")
+                frame_1based = extract_respawn_frame(topo.abs_path, traj.abs_path, frame[2], crd_path)
+                max_diff = check_respawn_frame(crd_path, topo.abs_path, source_projection[frame[2]], project)
+                logger.info(
+                    f"Respawn {dir_name}: frame {frame_1based} (1-based) of "
+                    f"{traj.abs_path}; projection check max |diff| {max_diff:.2e}"
                 )
-                # projection rows the frames were selected from (same seed / epoch tags)
-                source_projection = np.load(
-                    workspace.get_files(
-                        workspace.get_files_by_tags(
-                            [f"seed_{i}", f"run_epoch_{e}", "prod_projection"]
-                        )
-                    ).abs_path
-                )
+                workspace.add_file(crd_path, tags=[f"seed_{seed_num}", "coords", f"epoch_{epoch_num}"])
+                seed_num += 1
+            gc.collect()
 
-                # Process frames using cpptraj
-                for frame in respawn_by_source_sim[respawn_dir.abs_path]:
-                    print(frame)
-                    core_name = (
-                        respawn_dir.filename.split("_")[0]
-                        + respawn_dir.filename.split("_")[-1]
-                    )
-                    dir_name = "_".join(
-                        [
-                            f"e{epoch_num+1}s{seed_num}",
-                            core_name,
-                            f"f{frame[2]}m{frame[1]}",
-                        ]
-                    )
-                    dir_path = os.path.join(respawn_root, dir_name)
-                    os.mkdir(dir_path)
-                    workspace.add_file(
-                        dir_path,
-                        tags=[f"epoch_{epoch_num}_dir", f"seed_dir_{seed_num}"],
-                    )
-                    fs.safe_copy(topo.abs_path, dir_path)
-                    workspace.add_file(
-                        os.path.join(dir_path, topo.filename),
-                        tags=["topology", f"seed_{seed_num}", f"epoch_{epoch_num}"],
-                    )
 
-                    # Extract the selected frame (strided index frame[2]) and check it
-                    crd_path = os.path.join(dir_path, "selected_respawn.rst")
-                    frame_1based = extract_respawn_frame(
-                        topo.abs_path, traj.abs_path, frame[2], crd_path
-                    )
-                    max_diff = check_respawn_frame(
-                        crd_path, topo.abs_path, source_projection[frame[2]],
-                        projectTrajectory,
-                    )
-                    logger.info(
-                        f"Respawn {dir_name}: frame {frame_1based} (1-based) of "
-                        f"{traj.abs_path}; projection check max |diff| {max_diff:.2e}"
-                    )
+def processSimulations(
+    config: conf.JobConfig,
+    log_path: str,
+    workspace: fs.AdaptiveWorkplace,
+    submitit_results,
+    epoch_num: int,
+):
+    """The processing job of one epoch. Returns the updated workspace (-1 if the epoch's files are not valid)."""
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        handlers=[logging.FileHandler(log_path), logging.StreamHandler()],
+    )
+    logger = logging.getLogger(__name__)
+    os.chdir(config.working_dir)
 
-                    workspace.add_file(
-                        crd_path,
-                        tags=[f"seed_{seed_num}", "coords", f"epoch_{epoch_num}"],
-                    )
-                    seed_num += 1
+    if not validateEpoch(
+        workspace, config, epoch_num, config.general.prod_num_frames, submitit_results
+    ):
+        return -1
 
-                gc.collect()
+    project = load_projection(
+        workspace.get_files(workspace.get_files_by_tags("projection")).abs_path, "projectTrajectory"
+    )
+    project_protein = load_projection(
+        workspace.get_files(workspace.get_files_by_tags("protein_projection")).abs_path, "proteinProjection"
+    )
+    project_epoch(config, workspace, epoch_num, project, project_protein)
+
+    features = load_features(config, workspace, epoch_num, "prod_projection")
+    logger.info(f"Loaded {len(features)} timeseries for model construction")
+    run_dirs = [x[0] for x in features]
+    lengths = [len(x[1]) for x in features]
+    msm, coarse_msm, num_micro, microstates = build_msm(config, [x[1] for x in features], epoch_num)
+    del features
+    gc.collect()
+
+    spawncounts, assignments_mapped = respawn_counts(config, msm, coarse_msm, num_micro, microstates)
+    dihedral_trajs = dict(load_features(config, workspace, epoch_num, "dihedral_projection"))
+    frame_selection = select_frames(spawncounts, microstates, run_dirs, lengths, dihedral_trajs, assignments_mapped)
+    del dihedral_trajs
+    gc.collect()
+
+    write_respawns(config, workspace, epoch_num, frame_selection, project)
 
     if workspace.check_all_files():
         logger.critical(

@@ -131,6 +131,47 @@ def local_ssd_parameters(ssd) -> dict:
     return {"slurm_constraint": "local_ssd", "slurm_additional_parameters": {"tmp": ssd}} if ssd else {}
 
 
+def node_executor(config: conf.JobConfig, k: int = 1):
+    """submitit executor for simulation jobs, each running k simulations on one GPU (k > 1: sim_api.launch_bundle via
+    MPS; CPUs and memory scale with k, and the local SSD is requested if configured)."""
+    node = config.slurm_node
+    max_conc = config.general.max_concurent
+    executor = submit.AutoExecutor(folder=config.slurm_log_dir)
+    executor.update_parameters(
+        timeout_min=node.time,
+        slurm_partition=node.partition,
+        slurm_job_name=node.name,
+        cpus_per_task=node.ncpus * k,
+        mem_gb=node.memory_gb * k if node.memory_gb else None,
+        slurm_gres=node.gres,
+        slurm_account=node.account,
+        slurm_qos=node.qos,
+        slurm_array_parallelism=-(-max_conc // k) if max_conc else None,
+        slurm_setup=node.setup_commands,
+        **local_ssd_parameters(local_ssd(config) if k > 1 else None),
+    )
+    return executor
+
+
+def processing_executor(config: conf.JobConfig):
+    """submitit executor for the processing job of an epoch (adaptive_processing.processSimulations)."""
+    master = config.slurm_master
+    executor = submit.AutoExecutor(folder=config.slurm_log_dir)
+    executor.update_parameters(
+        timeout_min=master.time,
+        tasks_per_node=1,
+        nodes=1,
+        slurm_partition=master.partition,
+        slurm_job_name=master.name,
+        cpus_per_task=master.ncpus,
+        mem_gb=master.memory_gb,
+        local_setup=master.setup_commands,
+        slurm_account=master.account,
+        slurm_setup=master.setup_commands,
+    )
+    return executor
+
+
 def make_bundles(indices: list, k: int) -> list:
     """Consecutive groups of at most k run indices, in order (50 runs, k=3 -> 16 x 3 + 1 x 2)."""
     return [list(indices[i : i + k]) for i in range(0, len(indices), k)]
@@ -186,22 +227,8 @@ def _launch_epoch_packed(config: conf.JobConfig, work_files, epoch_num, k) -> li
     """One GPU job per bundle of k simulations, run concurrently through MPS (sim_api.launch_bundle)."""
     logger = logging.getLogger(__name__)
     node = config.slurm_node
-    max_conc = config.general.max_concurent
     ssd = local_ssd(config)
-    executor = submit.AutoExecutor(folder=config.slurm_log_dir)
-    executor.update_parameters(
-        timeout_min=node.time,
-        slurm_partition=node.partition,
-        slurm_job_name=node.name,
-        cpus_per_task=node.ncpus * k,
-        mem_gb=node.memory_gb * k if node.memory_gb else None,
-        slurm_gres=node.gres,
-        slurm_account=node.account,
-        slurm_qos=node.qos,
-        slurm_array_parallelism=-(-max_conc // k) if max_conc else None,
-        slurm_setup=node.setup_commands,
-        **local_ssd_parameters(ssd),
-    )
+    executor = node_executor(config, k)
     logger.info(
         f"Packed epoch {epoch_num}: {len(work_files)} runs, {k} per GPU via MPS, "
         f"{len(make_bundles(list(range(len(work_files))), k))} bundle jobs "
@@ -262,26 +289,14 @@ def launch_epoch(
         logger.warning("local_ssd is set but used only for packed epochs (runs_per_gpu > 1): runs write to their run "
                        "folders")
 
-    node_executor = submit.AutoExecutor(folder=config.slurm_log_dir)
-    node_executor.update_parameters(
-        timeout_min=config.slurm_node.time,
-        slurm_partition=config.slurm_node.partition,
-        slurm_job_name=config.slurm_node.name,
-        cpus_per_task=config.slurm_node.ncpus,
-        mem_gb=config.slurm_node.memory_gb,
-        slurm_gres=config.slurm_node.gres,
-        slurm_account=config.slurm_node.account,
-        slurm_qos=config.slurm_node.qos,
-        slurm_array_parallelism=config.general.max_concurent,
-        slurm_setup=config.slurm_node.setup_commands,
-    )
+    executor = node_executor(config)
     outputs = []
     if config.general.pre_epoch_heating and config.general.pre_epoch_equil:
         # everything run
         jobs = []
-        with node_executor.batch():
+        with executor.batch():
             for wfiles in work_files:
-                job = node_executor.submit(
+                job = executor.submit(
                     sa.launch_everything, wfiles[0].abs_path, wfiles[1], wfiles[2]
                 )
                 jobs.append(job)
@@ -310,7 +325,7 @@ def launch_epoch(
                                 f"Resubmitting failed prod job for seed {idx} in epoch {epoch_num}"
                             )
                             logger.info(f"due to {desc}")
-                            new_job = node_executor.submit(
+                            new_job = executor.submit(
                                 sa.launch_prod,
                                 work_files[idx][0].abs_path,
                                 work_files[idx][1],
@@ -328,9 +343,9 @@ def launch_epoch(
         if config.general.pre_epoch_heating:
             n_work_files = []
             jobs = []
-            with node_executor.batch():
+            with executor.batch():
                 for wfiles in work_files:
-                    job = node_executor.submit(
+                    job = executor.submit(
                         sa.launch_heating, wfiles[0].abs_path, wfiles[1], wfiles[2]
                     )
                     jobs.append(job)
@@ -360,7 +375,7 @@ def launch_epoch(
                                     f"Resubmitting failed heating job for seed {idx} in epoch {epoch_num}"
                                 )
                                 logger.info(f"due to {desc}")
-                                new_job = node_executor.submit(
+                                new_job = executor.submit(
                                     sa.launch_heating,
                                     work_files[idx][0].abs_path,
                                     work_files[idx][1],
@@ -381,9 +396,9 @@ def launch_epoch(
         if config.general.pre_epoch_equil:
             n_work_files = []
             jobs = []
-            with node_executor.batch():
+            with executor.batch():
                 for wfiles in work_files:
-                    job = node_executor.submit(
+                    job = executor.submit(
                         sa.launch_equil, wfiles[0].abs_path, wfiles[1], wfiles[2]
                     )
                     jobs.append(job)
@@ -413,7 +428,7 @@ def launch_epoch(
                                     f"Resubmitting failed equil job for seed {idx} in epoch {epoch_num}"
                                 )
                                 logger.info(f"due to {desc}")
-                                new_job = node_executor.submit(
+                                new_job = executor.submit(
                                     sa.launch_equil,
                                     work_files[idx][0].abs_path,
                                     work_files[idx][1],
@@ -433,9 +448,9 @@ def launch_epoch(
 
         # Production run
         jobs = []
-        with node_executor.batch():
+        with executor.batch():
             for wfiles in work_files:
-                job = node_executor.submit(
+                job = executor.submit(
                     sa.launch_prod, wfiles[0].abs_path, wfiles[1], wfiles[2]
                 )
                 jobs.append(job)
@@ -464,7 +479,7 @@ def launch_epoch(
                                 f"Resubmitting failed prod job for seed {idx} in epoch {epoch_num}"
                             )
                             logger.info(f"due to {desc}")
-                            new_job = node_executor.submit(
+                            new_job = executor.submit(
                                 sa.launch_prod,
                                 work_files[idx][0].abs_path,
                                 work_files[idx][1],
