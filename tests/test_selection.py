@@ -94,7 +94,7 @@ def test_uniq_sort_order_on_a_line():
 
 def test_uniq_sort_blocks_change_nothing():
     # invariant: row blocks (memory bound) give the same order as all rows at once
-    a = np.random.default_rng(3).uniform(-60, 60, size=(257, 40))
+    a = np.random.default_rng(3).uniform(-180, 180, size=(257, 40))
     saved = ap.UNIQ_SORT_BLOCK
     try:
         ap.UNIQ_SORT_BLOCK = 10**9
@@ -104,6 +104,28 @@ def test_uniq_sort_blocks_change_nothing():
     finally:
         ap.UNIQ_SORT_BLOCK = saved
     assert [int(i) for i in whole] == [int(i) for i in blocks]
+
+
+def test_uniq_sort_wraps_dihedrals():
+    # one dihedral: 179, -179, 0 degrees. Wrapped distances: 179 to -179 = 2, each to 0 = 179.
+    # Mean distance to the others: 90.5, 90.5, 179 -> the 0-degree frame is the most atypical (first).
+    # (Without wrapping 179 to -179 would be 358 apart and the 0-degree frame would come last.)
+    order = [int(i) for i in ap.uniq_sort(np.array([[179.0], [-179.0], [0.0]]))]
+    assert order[0] == 2, order
+    # a difference of exactly 180 degrees stays 180 in magnitude: frames 0, 180, 90 -> means 135, 135, 90
+    assert [int(i) for i in ap.uniq_sort(np.array([[0.0], [180.0], [90.0]]))][-1] == 2
+
+
+def test_uniq_sort_invariant_under_angle_shifts():
+    # adding 360 to any single angle, or rotating every angle of a column by the same amount, changes no distance
+    rng = np.random.default_rng(5)
+    a = rng.uniform(-180, 180, size=(60, 8))
+    ref = [int(i) for i in ap.uniq_sort(a)]
+    b = a.copy()
+    b[rng.integers(0, 60, 30), rng.integers(0, 8, 30)] += 360
+    c = (a + rng.uniform(0, 360, size=8) + 180) % 360 - 180
+    assert [int(i) for i in ap.uniq_sort(b)] == ref
+    assert [int(i) for i in ap.uniq_sort(c)] == ref
 
 
 if __name__ == "__main__":

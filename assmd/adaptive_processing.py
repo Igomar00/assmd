@@ -349,10 +349,15 @@ def validateEpoch(workspace, config, epoch_num, prod_num_frames, submitit_result
 
 # uniq_sort computes pairwise differences for this many matrix elements at a time (float64: 1 GiB, ~2 GiB peak)
 UNIQ_SORT_BLOCK = 2**27
+# Period of the protein projection's columns: dihedrals in DEGREES (pytraj multidihedral)
+DIHEDRAL_PERIOD = 360.0
 
 
-def uniq_sort(array):
-    """Row indices of array (frames x dihedrals) by decreasing average Euclidean distance to the other rows."""
+def uniq_sort(array, period=DIHEDRAL_PERIOD):
+    """Row indices of array (frames x dihedral angles) by decreasing average distance to the other rows.
+
+    Distance = Euclidean norm of the angle differences, each wrapped to [-period/2, period/2) (decided 2026-11-26:
+    -179 and 179 degrees are 2 degrees apart, not 358). Every column must be an angle in the units of period."""
     n = array.shape[0]
     if n == 1:
         return [0]  # a list, so that `* mult` below repeats it (np.array([0]) * mult stayed one element)
@@ -363,6 +368,9 @@ def uniq_sort(array):
     avg_distances = np.empty(n)
     for start in range(0, n, rows):
         diff = array[start : start + rows, None, :] - array[None, :, :]
+        diff += period / 2  # in place: shortest signed difference (d + p/2) mod p - p/2
+        np.mod(diff, period, out=diff)
+        diff -= period / 2
         avg_distances[start : start + rows] = np.sum(np.linalg.norm(diff, axis=-1), axis=1) / (n - 1)
     sorted_idx = np.argsort(avg_distances)[::-1]
     return list(sorted_idx)
