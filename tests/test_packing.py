@@ -132,9 +132,9 @@ def test_config_default_and_validation():
         raise AssertionError("runs_per_gpu=0 was accepted")
 
 
-# Oct 2025 campaign checkpoint (2025-11-12). 3_presim was used before, but the packed relaunch on 2026-11-23 rewrote it
-# with runs_per_gpu=3, so it no longer predates the option.
-CHK = "/mnt/storage_5/scratch/pl0252-02/asmd/asmd_runs/linb-wt_dbe/workdir/2_postsim.chkpoint"
+# dhaa_dbe checkpoint of 2025 (written before runs_per_gpu existed). linb-wt_dbe 3_presim and later 2_postsim were used
+# before; they were rewritten (2026-11-23) or discarded (2026-11-26).
+CHK = "/mnt/storage_5/scratch/pl0252-02/asmd/asmd_runs/dhaa_dbe/workdir/2_postsim.chkpoint"
 
 
 def test_old_checkpoint_loads_and_defaults_to_one():

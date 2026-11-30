@@ -1,0 +1,305 @@
+"""Tests of the sampler's plumbing: respawn frame extraction, output validation, file registry, initialisation checks,
+job functions.
+
+VERIFICATION tests: expected values come from the specification (docstrings, AMBER/NetCDF conventions, a trajectory
+whose frame f has atom 0 at x = f), not from running the code. A tiny 3-atom PDB system stands in for a real one
+(pytraj and cpptraj read PDB as topology). The fake pmemd.cuda of tests/dryrun/bin is used where pmemd would run.
+Run: PYTHONPATH=<this repo> python tests/test_plumbing.py
+"""
+import errno
+import logging
+import os
+import pickle
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
+
+import numpy as np
+import pytraj as pt
+
+from assmd import adaptive_processing as ap
+from assmd import config as conf
+from assmd import file_structure as fs
+from assmd import sim_api as sa
+from assmd import sim_runner as sr
+from assmd import workspace as ws
+
+logging.basicConfig(level=logging.CRITICAL + 1)  # the tested code logs CRITICAL on purpose
+HERE = os.path.dirname(os.path.abspath(__file__))
+PDB = """ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00  0.00           N
+ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00  0.00           C
+ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00  0.00           C
+END
+"""
+
+
+class TmpDir:
+    def __enter__(self):
+        self.cwd = os.getcwd()
+        self.d = tempfile.mkdtemp(prefix="test_plumbing_")
+        return self.d
+
+    def __exit__(self, *a):
+        os.chdir(self.cwd)
+        shutil.rmtree(self.d, ignore_errors=True)
+
+
+def tiny_system(d, n_frames):
+    """topology.pdb and prod_traj.nc in d; frame f has atom 0 at x = f (so a frame read back tells its index)."""
+    top = os.path.join(d, "topology.pdb")
+    with open(top, "w") as f:
+        f.write(PDB)
+    ref = pt.load(top)
+    xyz = np.repeat(ref.xyz, n_frames, axis=0)
+    xyz[:, 0, 0] = np.arange(n_frames)
+    traj = os.path.join(d, "prod_traj.nc")
+    pt.write_traj(traj, pt.Trajectory(xyz=xyz, top=ref.top), overwrite=True)
+    return top, traj
+
+
+def test_extract_respawn_frame_is_frame_10k():
+    # strided index k (projection loaded with stride 10) -> 0-based frame 10 k -> atom 0 at x = 10 k
+    with TmpDir() as d:
+        top, traj = tiny_system(d, 200)
+        for k in (0, 3, 19):
+            crd = os.path.join(d, f"respawn_{k}.rst")
+            assert ap.extract_respawn_frame(top, traj, k, crd) == 10 * k + 1  # 1-based frame reported
+            x = pt.load(crd, top=top).xyz[0, 0, 0]
+            assert abs(x - 10 * k) < 1e-3, (k, x)
+            # the check accepts the selected row and rejects the neighbouring strided frame
+            proj = lambda t: t.xyz[:, 0, :]  # noqa: E731
+            rows = proj(pt.load(traj, top=top, stride=10))
+            assert ap.check_respawn_frame(crd, top, rows[k], proj) < 1e-3
+            try:
+                ap.check_respawn_frame(crd, top, rows[(k + 1) % 20], proj)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("a wrong frame passed the respawn check")
+
+
+def test_verify_trajectory_exact_count():
+    with TmpDir() as d:
+        top, traj = tiny_system(d, 40)
+        assert ap.verify_trajectory(traj, top, 40) == (True, "")
+        ok, msg = ap.verify_trajectory(traj, top, 41)  # one frame short of the expectation
+        assert not ok and "found 40" in msg, msg
+
+
+def _one_run_workspace(d, files=("prod_traj.nc", "prod_log.out", "prod_coords.rst")):
+    run = os.path.join(d, "epoch_1_runs", "seed_0")
+    os.makedirs(run)
+    w = fs.AdaptiveWorkplace(d)
+    w.add_file(run, tags=["run_dir_epoch_1", "run_seed_0"])
+    for name in files:
+        open(os.path.join(run, name), "w").close()
+    return w, run
+
+
+def test_missing_files_fail_validation():
+    with TmpDir() as d:
+        w, run = _one_run_workspace(d, files=("prod_log.out",))  # no trajectory, no restart, no topology
+        cfg = SimpleNamespace(general=SimpleNamespace(num_seeds=1))
+        res = ap.validate_simulation_directories(w, cfg, 1, 20, [(0, "cmd")])
+        assert res["overall_success"] is False
+        assert "Missing required files" in res["details"]["simulations"][0]["errors"][0]
+
+
+def test_projection_rejects_zero_filled_frames():
+    # a physically truncated NetCDF file still reports all frames; pytraj reads the missing ones as zeros
+    with TmpDir() as d:
+        w, run = _one_run_workspace(d, files=())
+        top, traj = tiny_system(run, 200)
+        w.add_file(top, tags=["run_epoch_1", "seed_0", "topology"])
+        w.add_file(traj, tags=["seed_0", "run_epoch_1", "prod_traj"])
+        cfg = SimpleNamespace(general=SimpleNamespace(num_seeds=1, prod_num_frames=200))
+        proj = lambda t: t.xyz[:, 0, :]  # noqa: E731
+        ap.project_epoch(cfg, w, 1, proj, proj)  # complete file: fine, 20 rows saved
+        assert np.load(os.path.join(run, "prod_projection.npy")).shape == (20, 3)
+        size = os.path.getsize(traj)
+        with open(traj, "r+b") as f:
+            f.truncate(size * 6 // 10)
+        assert sa.netcdf_frames(traj) == 200  # the header does not notice
+        try:
+            ap.project_epoch(cfg, w, 1, proj, proj)
+        except RuntimeError as e:
+            assert "all zero" in str(e), e
+        else:
+            raise AssertionError("truncated trajectory was projected")
+
+
+def test_registry_detects_missing_and_changed_files():
+    with TmpDir() as d:
+        w = fs.AdaptiveWorkplace(d)
+        a, b = os.path.join(d, "a.txt"), os.path.join(d, "b.txt")
+        for p in (a, b):
+            with open(p, "w") as f:
+                f.write("x")
+        w.add_file(a, tags="a")
+        w.add_file(b, tags="b", protected=True)
+        assert w.check_all_files() is False
+        os.utime(b, (0, 0))  # a new modification time alone is not a change (copies and moves do that)
+        assert w.check_all_files() is False
+        with open(b, "a") as f:
+            f.write("y")  # protected file changed size
+        assert w.check_all_files() is True
+        with open(b, "w") as f:
+            f.write("x")
+        os.remove(a)  # unprotected file gone
+        assert w.check_all_files() is True
+
+
+def test_restart_checkpoints_have_all_registered_files():
+    # the halted campaigns' restart points (2026-11-26): every registered file must still exist
+    found = 0
+    for chk in ("/mnt/storage_5/scratch/pl0252-02/asmd/asmd_runs/linb-wt_be/workdir/1_postsim.chkpoint",
+                "/mnt/storage_5/scratch/pl0252-02/asmd/asmd_runs/linb-wt_dbe/workdir/1_postsim.chkpoint",
+                "/mnt/storage_6/project_data/pl0252-02/asmd/runs/dhaa_be/workdir/1_postsim.chkpoint"):
+        if os.path.exists(chk):
+            with open(chk, "rb") as f:
+                w = pickle.load(f).workspace
+            assert w.check_all_files() is False, chk
+            found += 1
+    if not found:
+        print("  (skipped: no campaign checkpoint available)")
+
+
+def test_recovery_orders_seeds_by_number():
+    from assmd import checkpointer as chk
+    names = ["seed_10", "seed_2", "seed_0", "seed_1"]
+    assert sorted(names, key=chk.seed_order) == ["seed_0", "seed_1", "seed_2", "seed_10"]
+    names = ["e3s10_seed3_f1m2", "e3s2_e2s1f4m5_f9m1", "e3s0_seed0_f1m1"]
+    assert [n.split("_")[0] for n in sorted(names, key=chk.seed_order)] == ["e3s0", "e3s2", "e3s10"]
+
+
+def test_safe_chdir_raises_when_stale():
+    saved = os.chdir
+
+    def stale(path):
+        raise OSError(errno.ESTALE, "Stale file handle")
+
+    os.chdir = stale
+    try:
+        sa.safe_chdir("/nowhere", max_retries=2, retry_delay=0)
+    except OSError as e:
+        assert e.errno == errno.ESTALE
+    else:
+        raise AssertionError("safe_chdir returned although it could not change directory")
+    finally:
+        os.chdir = saved
+
+
+def test_run_list_turns_exceptions_into_failures():
+    def launch(wd, top, crd):
+        if wd == "bad":
+            raise RuntimeError("boom")
+        return 0, f"ran {wd}"
+
+    res = sa.run_list(launch, [("good", "t", "c"), ("bad", "t", "c")])
+    assert res[0] == (0, "ran good") and res[1][0] == -1 and "boom" in res[1][1]
+
+
+def test_pmemd_failure_reports_exit_status_and_stderr():
+    with TmpDir() as d:
+        run = os.path.join(d, "e2s1_x")
+        os.makedirs(run)
+        with open(os.path.join(run, "heating.in"), "w") as f:
+            f.write("&cntrl\n nstlim = 100, ntwx = 10,\n/\n")
+        saved = os.environ.get("PATH"), os.environ.get("FAKE_PMEMD_FAILURES")
+        os.environ["PATH"] = os.path.join(HERE, "dryrun", "bin") + ":" + saved[0]
+        os.environ["FAKE_PMEMD_FAILURES"] = "e2s1_:heating:fail"
+        try:
+            status, desc = sa.launch_heating(run, "topology.pdb", "coords.rst")
+        finally:
+            os.environ["PATH"] = saved[0]
+            os.environ.pop("FAKE_PMEMD_FAILURES") if saved[1] is None else os.environ.update(FAKE_PMEMD_FAILURES=saved[1])
+        assert status == -1 and "exit status 1" in desc and "injected failure" in desc, desc
+
+
+def test_bundle_fails_when_local_ssd_lacks_space():
+    with TmpDir() as d:
+        saved = sa.LOCAL_SSD_ROOT, os.environ.get("SLURM_JOB_ID"), sa.shutil.disk_usage
+        sa.LOCAL_SSD_ROOT = d
+        os.environ["SLURM_JOB_ID"] = "4242"
+        os.makedirs(os.path.join(d, "job_4242_scratch"))
+        sa.shutil.disk_usage = lambda p: SimpleNamespace(total=7 * 1024**4, used=0, free=37 * 1024**3)
+        try:
+            res = sa.launch_bundle([("r1", "t", "c"), ("r2", "t", "c")], "100G")  # 37 GiB free < 100 GiB
+            assert [r[0] for r in res] == [-1, -1] and "37.0 GiB free" in res[0][1], res
+        finally:
+            sa.LOCAL_SSD_ROOT, job, sa.shutil.disk_usage = saved
+            os.environ.pop("SLURM_JOB_ID") if job is None else os.environ.update(SLURM_JOB_ID=job)
+    assert sa.ssd_bytes("100G") == 100 * 1024**3 and sa.ssd_bytes("512M") == 512 * 1024**2
+
+
+def test_validate_outputs_checks_frame_count():
+    with TmpDir() as d:
+        top, traj = tiny_system(d, 37)
+        for name in ("prod_coords.rst",):
+            open(os.path.join(d, name), "w").write("x")
+        with open(os.path.join(d, "prod_log.out"), "w") as f:
+            f.write("|  Total wall time:  1 seconds\n")
+        with open(os.path.join(d, "prod.in"), "w") as f:
+            f.write("&cntrl\n nstlim = 400, ntwx = 10,\n/\n")  # 40 frames expected, 37 written
+        ok, why = sr.validate_simulation_outputs(d, "prod")
+        assert not ok and "37 frames, expected 40" in why, why
+
+
+def _init_config(d, seeds, prod_frames=20, num_seeds=3, projection="def projectTrajectory(traj):\n    return traj.xyz[:, 0, :]\n"):
+    with open(os.path.join(d, "prod.in"), "w") as f:
+        f.write("&cntrl\n nstlim = 200, ntwx = 10,\n/\n")  # 20 frames
+    with open(os.path.join(d, "ligand.py"), "w") as f:
+        f.write(projection)
+    with open(os.path.join(d, "protein.py"), "w") as f:
+        f.write("def proteinProjection(traj):\n    return np.column_stack([pt.calc_angle(traj, '@1 @2 @3')])\n")
+    node = dict(partition="p", time=10, output="o", name="n", qos="q", cluster="eagle", account="a")
+    return conf.JobConfig(
+        working_dir=os.path.join(d, "workdir"), slurm_log_dir=os.path.join(d, "slogs"),
+        general=dict(prod_config_path=os.path.join(d, "prod.in"), pre_epoch_heating=False, pre_epoch_equil=False,
+                     prod_num_frames=prod_frames, num_seeds=num_seeds, num_epoch=1, max_concurent=1),
+        slurm_node=node, slurm_master=node,
+        init=dict(seed_parm_paths=[s[0] for s in seeds], seed_paths=[s[1] for s in seeds]),
+        ligand_model=dict(projection_function=os.path.join(d, "ligand.py"),
+                          protein_projection_function=os.path.join(d, "protein.py")))
+
+
+def _seed(d):
+    top = os.path.join(d, "seed.pdb")
+    with open(top, "w") as f:
+        f.write(PDB)
+    return top, top
+
+
+def test_init_single_seed_is_copied_to_every_seed():
+    with TmpDir() as d:
+        w = ws.prepare_initial_workspace(_init_config(d, [_seed(d)], num_seeds=3))
+        for i in range(3):
+            assert os.path.exists(os.path.join(d, "workdir", "epoch_0", f"seed_{i}", "coords.pdb")), i
+            w.get_files_by_tags([f"seed_{i}", "coords"])
+
+
+def test_init_rejects_frame_mismatch_and_broken_projection():
+    for kwargs, what in ((dict(prod_frames=21), "prod_num_frames 21 vs nstlim // ntwx 20"),
+                         (dict(projection="def projectTrajectory(traj):\n    return undefined_name\n"),
+                          "projection raising NameError")):
+        with TmpDir() as d:
+            try:
+                ws.prepare_initial_workspace(_init_config(d, [_seed(d)], **kwargs))
+            except SystemExit:
+                continue
+            raise AssertionError(f"initialisation accepted {what}")
+
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    failed = 0
+    for n, f in tests:
+        try:
+            f()
+            print(f"PASS {n}")
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL {n}: {e!r}")
+    print(f"{len(tests) - failed}/{len(tests)} passed")
+    sys.exit(1 if failed else 0)
