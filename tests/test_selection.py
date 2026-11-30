@@ -80,7 +80,7 @@ def test_draw_follows_probabilities_and_labels():
     microstates = np.repeat(np.arange(6), [10, 30, 20, 5, 15, 7])
     msm = SimpleNamespace(count_model=SimpleNamespace(state_symbols=labels))
     cfg = SimpleNamespace(general=SimpleNamespace(num_seeds=100_000, os_enthropy_seed=1))
-    counts, macro = ap.respawn_counts(cfg, msm, coarse(), 6, microstates)
+    counts, macro = ap.respawn_counts(cfg, msm, coarse(), 6, microstates, np.random.SeedSequence(1))
     assert counts.sum() == 100_000 and counts[5] == 0 and counts[1] == 0
     assert np.allclose(counts[[0, 2, 3, 4]] / 1e5, [0.2, 0.4, 0.2, 0.2], atol=0.01), counts
     assert list(macro) == [0, -1, 1, 2, 2, -1]
@@ -126,6 +126,36 @@ def test_uniq_sort_invariant_under_angle_shifts():
     c = (a + rng.uniform(0, 360, size=8) + 180) % 360 - 180
     assert [int(i) for i in ap.uniq_sort(b)] == ref
     assert [int(i) for i in ap.uniq_sort(c)] == ref
+
+
+def test_epoch_streams_reproducible_and_distinct():
+    # spec: stream of epoch E = SeedSequence(entropy, spawn_key=(E,)); same inputs -> same draws, other epoch -> other
+    # draws; a config stored before 2026-11-26 holds SeedSequence(entropy) itself and must give the same stream
+    def draws(entropy, epoch):
+        cfg = SimpleNamespace(general=SimpleNamespace(os_enthropy_seed=entropy))
+        return np.random.default_rng(ap.epoch_seed_sequence(cfg, epoch)).integers(0, 2**32, size=8)
+
+    assert np.array_equal(draws(12345, 3), draws(12345, 3))
+    assert not np.array_equal(draws(12345, 3), draws(12345, 4))
+    assert not np.array_equal(draws(12345, 3), draws(12346, 3))
+    assert np.array_equal(draws(np.random.SeedSequence(12345), 3), draws(12345, 3))
+
+
+def test_clustering_reproducible_with_seed():
+    # same seed sequence -> identical microstates (kmeans++ start + mini-batch shuffling are seeded), with 2 threads
+    rng = np.random.default_rng(0)
+    trajs = [rng.normal(c, 1.0, size=(400, 4)) for c in (0, 3, 6, 9)]
+    cfg = SimpleNamespace(
+        ligand_model=SimpleNamespace(do_tica=False, ticalag=1, num_micro=40, markov_lag=1, num_macro=2),
+        slurm_master=SimpleNamespace(ncpus=2), general=SimpleNamespace(num_seeds=4), working_dir=None)
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        cfg.working_dir = d
+        a = ap.build_msm(cfg, trajs, 1, np.random.SeedSequence(7))[3]
+        b = ap.build_msm(cfg, trajs, 1, np.random.SeedSequence(7))[3]
+        c = ap.build_msm(cfg, trajs, 1, np.random.SeedSequence(8))[3]
+    assert np.array_equal(a, b)
+    assert not np.array_equal(a, c)
 
 
 if __name__ == "__main__":

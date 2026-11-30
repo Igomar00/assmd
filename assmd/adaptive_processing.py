@@ -430,6 +430,14 @@ def check_respawn_frame(crd_path, topo_path, expected_row, projection_fn, tol=RE
     return max_diff
 
 
+def epoch_seed_sequence(config, epoch_num):
+    """Random stream of an epoch's processing: SeedSequence(campaign entropy, spawn_key=(epoch_num,)), reproducible from
+    the logged entropy and independent between epochs (until 2026-11-26 every epoch reused the campaign's stream)."""
+    entropy = config.general.os_enthropy_seed
+    entropy = getattr(entropy, "entropy", entropy)  # configs stored before 2026-11-26 hold a SeedSequence object
+    return np.random.SeedSequence(entropy, spawn_key=(epoch_num,))
+
+
 def load_projection(path, name):
     """The function `name` defined in a user projection file. The file runs with this module's globals available, as
     it always did (the protein projection files use np and pt without importing them)."""
@@ -490,12 +498,13 @@ def load_features(config, workspace, epoch_num, tag):
     return features
 
 
-def build_msm(config, trajs, epoch_num):
+def build_msm(config, trajs, epoch_num, seed_sequence):
     """tICA (if do_tica) -> mini-batch k-means microstates -> MSM on the largest connected set -> PCCA+ macrostates.
 
     trajs: one feature array per run (frames x features). Saves epoch_<N>_MSM.dump and epoch_<N>_coarse_MSM.dump in the
     working directory. Returns (msm, coarse_msm, num_micro, microstates): num_micro is the number of k-means clusters,
-    microstates the cluster of every frame of all runs concatenated in the order of trajs."""
+    microstates the cluster of every frame of all runs concatenated in the order of trajs.
+    seed_sequence seeds the clustering (kmeans++ start and the shuffling of mini-batches), so it can be replayed."""
     logger = logging.getLogger(__name__)
     lengths = [len(t) for t in trajs]
     if config.ligand_model.do_tica:
@@ -519,6 +528,9 @@ def build_msm(config, trajs, epoch_num):
     clusterer = dt.clustering.MiniBatchKMeans(
         num_micro, n_jobs=config.slurm_master.ncpus
     )
+    seed = int(seed_sequence.generate_state(1)[0])
+    clusterer.fixed_seed = seed  # kmeans++ initial centres
+    np.random.seed(seed)  # deeptime's MiniBatchKMeans.fit shuffles the data with numpy's global generator
     logger.info(f"Discretized trajectories into {num_micro} microstates")
     microstates = clusterer.fit_transform(concatenated_trajs)
     del concatenated_trajs
@@ -574,10 +586,10 @@ def respawn_probabilities(coarse_msm, frames):
     return core_idx, core_prob / core_prob.sum()
 
 
-def respawn_counts(config, msm, coarse_msm, num_micro, microstates):
+def respawn_counts(config, msm, coarse_msm, num_micro, microstates, seed_sequence):
     """Number of respawns of every microstate (array over all num_micro k-means labels) and, for the log, the macrostate
     of every core microstate (-1 for the others). The num_seeds respawns are one multinomial draw over the core set with
-    the probabilities of respawn_probabilities."""
+    the probabilities of respawn_probabilities, from the random stream seed_sequence."""
     logger = logging.getLogger(__name__)
     active_set = msm.count_model.state_symbols
     assignments = coarse_msm.assignments
@@ -597,7 +609,7 @@ def respawn_counts(config, msm, coarse_msm, num_micro, microstates):
             f"({int(in_m.sum())} core), respawn probability {core_prob[in_m].sum():.4f}"
         )
 
-    gen = np.random.default_rng(seed=config.general.os_enthropy_seed)
+    gen = np.random.default_rng(seed_sequence)
     spawncounts = gen.multinomial(config.general.num_seeds, core_prob)
     logger.info(f"resulting core set has {len(core_set)}")
     spawncounts_mapped = np.zeros(num_micro)
@@ -737,15 +749,19 @@ def processSimulations(
     )
     project_epoch(config, workspace, epoch_num, project, project_protein)
 
+    epoch_seed = epoch_seed_sequence(config, epoch_num)
+    logger.info(f"random stream of epoch {epoch_num}: SeedSequence(entropy={epoch_seed.entropy}, spawn_key={epoch_seed.spawn_key})")
+    clustering_seed, draw_seed = epoch_seed.spawn(2)
+
     features = load_features(config, workspace, epoch_num, "prod_projection")
     logger.info(f"Loaded {len(features)} timeseries for model construction")
     run_dirs = [x[0] for x in features]
     lengths = [len(x[1]) for x in features]
-    msm, coarse_msm, num_micro, microstates = build_msm(config, [x[1] for x in features], epoch_num)
+    msm, coarse_msm, num_micro, microstates = build_msm(config, [x[1] for x in features], epoch_num, clustering_seed)
     del features
     gc.collect()
 
-    spawncounts, assignments_mapped = respawn_counts(config, msm, coarse_msm, num_micro, microstates)
+    spawncounts, assignments_mapped = respawn_counts(config, msm, coarse_msm, num_micro, microstates, draw_seed)
     dihedral_trajs = dict(load_features(config, workspace, epoch_num, "dihedral_projection"))
     frame_selection = select_frames(spawncounts, microstates, run_dirs, lengths, dihedral_trajs, assignments_mapped)
     del dihedral_trajs

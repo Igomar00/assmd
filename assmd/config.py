@@ -106,9 +106,8 @@ def loadConfig(config_path: str) -> JobConfig:  # Claude Sonnet 3.5
         # Create and validate JobConfig object
         job_config = JobConfig(**config_dict["job"])
 
-        if job_config.general.os_enthropy_seed is None:
-            sq = np.random.SeedSequence()
-            job_config.general.os_enthropy_seed = sq
+        if job_config.general.os_enthropy_seed is None:  # draw the campaign's entropy once; stored and logged as an int
+            job_config.general.os_enthropy_seed = np.random.SeedSequence().entropy
 
         return job_config
 

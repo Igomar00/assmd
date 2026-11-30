@@ -136,6 +136,8 @@ def main():
     elif args.restart:
         chk_file = args.restart
         chkpoint = chk.Checkpoint.load(chk_file)
+        entropy = chkpoint.config.general.os_enthropy_seed
+        logger.info(f"USING OS ENTROPY VALUE: {getattr(entropy, 'entropy', entropy)}")
         start_epoch, job_def, workspace = chk.resume_from_checkpoint(chkpoint)
 
     if args.runs_per_gpu is not None:
