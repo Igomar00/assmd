@@ -21,6 +21,14 @@ class SlurmConfig(BaseModel):
     output: str
     name: str
     ncpus: int = Field(ge=1, default=1)
+    # slurm_node only: simulations run concurrently on ONE GPU through NVIDIA MPS (1 = one simulation per GPU job, the
+    # original behaviour). A bundle job requests ncpus * runs_per_gpu CPUs and memory_gb * runs_per_gpu memory.
+    runs_per_gpu: int = Field(ge=1, default=1)
+    # slurm_node only, eagle only, packed epochs only (runs_per_gpu > 1): e.g. "100G" -> bundle jobs request
+    # --constraint=local_ssd --tmp=100G; the runs then execute on the node's local NVMe (/mnt/local/job_<id>_scratch,
+    # quota = tmp, wiped after the job) and their outputs are copied back to the run folders at the end.
+    # None = runs write to their run folders directly (original behaviour).
+    local_ssd: Optional[str] = Field(default=None, pattern=r"^[1-9][0-9]*[MGT]$")
     qos: str
     cluster: Literal["eagle", "labbit"]
     account: str

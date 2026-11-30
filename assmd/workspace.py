@@ -194,12 +194,12 @@ def prepare_initial_workspace(config: conf.JobConfig) -> fs.AdaptiveWorkplace:
                 workspace.get_files_by_tags([f"seed_{i}", "coords"])
             ].abs_path
         )
-    #test_coords_and_project(
+    # test_coords_and_project(
     #    tops,
     #    crds,
     #    workspace.files[workspace.get_files_by_tags("projection")].abs_path,
     #    workspace.files[workspace.get_files_by_tags("protein_projection")].abs_path,
-    #)
+    # )
 
     try:
         shutil.copyfile(config.general.prod_config_path, "prod.in")

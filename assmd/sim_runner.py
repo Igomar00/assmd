@@ -114,6 +114,121 @@ def validate_simulation_outputs(directory: str, job_type: str) -> tuple[bool, st
     return True, "All checks passed"
 
 
+def runs_per_gpu(config: conf.JobConfig) -> int:
+    """Simulations per GPU job. Checkpoints written before this option existed hold a config without the field: 1."""
+    return int(getattr(config.slurm_node, "runs_per_gpu", 1) or 1)
+
+
+def local_ssd(config: conf.JobConfig):
+    """--tmp size of the node-local SSD requested for bundle jobs (e.g. "100G"), or None. Checkpoints written before
+    this option existed hold a config without the field: None."""
+    return getattr(config.slurm_node, "local_ssd", None) or None
+
+
+def local_ssd_parameters(ssd) -> dict:
+    """submitit parameters for eagle's managed node-local SSD: #SBATCH --constraint=local_ssd and --tmp=<ssd>.
+    The prolog then creates /mnt/local/job_<SLURM_JOB_ID>_scratch, which sim_api.launch_bundle uses."""
+    return {"slurm_constraint": "local_ssd", "slurm_additional_parameters": {"tmp": ssd}} if ssd else {}
+
+
+def make_bundles(indices: list, k: int) -> list:
+    """Consecutive groups of at most k run indices, in order (50 runs, k=3 -> 16 x 3 + 1 x 2)."""
+    return [list(indices[i : i + k]) for i in range(0, len(indices), k)]
+
+
+def run_packed(n_runs, k, submit_bundles, run_ok, update_rate, epoch_num, logger, sleep=time.sleep):
+    """Scheduling logic of a packed epoch, independent of SLURM (tested in tests/test_packing.py).
+
+    submit_bundles(list of index lists) -> list of (job, indices); job has .done() and .result() -> list of
+        (status, desc), one per index. Called again for retries.
+    run_ok(index) -> (ok, desc): checks the run's production outputs (validate_simulation_outputs).
+    Each run gets at most one retry, with the FULL protocol (heating + equilibration + production), grouped again
+    into bundles of up to k. (The one-run-per-GPU path retries with production only, from the run's start
+    coordinates: a respawn frame has no velocities, so that retry cannot work with irest=1.)
+    Returns one (status, desc) per run in index order; status 0 only if the run's outputs pass run_ok.
+    """
+    results = [None] * n_runs
+    retried = [False] * n_runs
+    active = submit_bundles(make_bundles(list(range(n_runs)), k))
+    while active:
+        sleep(update_rate)
+        still, retry = [], []
+        for job, idx in active:
+            if not job.done():
+                still.append((job, idx))
+                continue
+            try:
+                res = list(job.result())
+                if len(res) != len(idx):
+                    raise RuntimeError(f"bundle returned {len(res)} results for {len(idx)} runs")
+            except Exception as e:  # noqa: BLE001 - whole bundle failed (node failure, MPS not starting, ...)
+                logger.error(f"Bundle for seeds {idx} threw exception: {e}")
+                res = [(-1, f"Exception: {e}")] * len(idx)
+            for i, r in zip(idx, res):
+                ok, desc = run_ok(i)
+                if ok and r[0] == 0:
+                    results[i] = r
+                elif not retried[i]:
+                    logger.info(f"Resubmitting failed run for seed {i} in epoch {epoch_num} (full protocol)")
+                    logger.info(f"due to {desc if not ok else r[1]}")
+                    retried[i] = True
+                    retry.append(i)
+                else:
+                    logger.error(f"job for seed {i} was already resubmitted")
+                    results[i] = r if r[0] != 0 else (-1, desc)
+        active = still
+        if retry:
+            active += submit_bundles(make_bundles(retry, k))
+    return results
+
+
+def _launch_epoch_packed(config: conf.JobConfig, work_files, epoch_num, k) -> list[Tuple[int, str]]:
+    """One GPU job per bundle of k simulations, run concurrently through MPS (sim_api.launch_bundle)."""
+    logger = logging.getLogger(__name__)
+    node = config.slurm_node
+    max_conc = config.general.max_concurent
+    ssd = local_ssd(config)
+    executor = submit.AutoExecutor(folder=config.slurm_log_dir)
+    executor.update_parameters(
+        timeout_min=node.time,
+        slurm_partition=node.partition,
+        slurm_job_name=node.name,
+        cpus_per_task=node.ncpus * k,
+        mem_gb=node.memory_gb * k if node.memory_gb else None,
+        slurm_gres=node.gres,
+        slurm_account=node.account,
+        slurm_qos=node.qos,
+        slurm_array_parallelism=-(-max_conc // k) if max_conc else None,
+        slurm_setup=node.setup_commands,
+        **local_ssd_parameters(ssd),
+    )
+    logger.info(
+        f"Packed epoch {epoch_num}: {len(work_files)} runs, {k} per GPU via MPS, "
+        f"{len(make_bundles(list(range(len(work_files))), k))} bundle jobs "
+        f"({node.ncpus * k} CPUs, {node.memory_gb * k if node.memory_gb else 'default'} GB each, "
+        f"local SSD {'--tmp=' + ssd if ssd else 'off'})"
+    )
+
+    def submit_bundles(groups):
+        submitted = []
+        with executor.batch():
+            for g in groups:
+                runs = [(work_files[i][0].abs_path, work_files[i][1], work_files[i][2]) for i in g]
+                submitted.append((executor.submit(sa.launch_bundle, runs), g))
+        for job, g in submitted:
+            logger.info(f"Bundle job {job.job_id}: seeds {g}")
+        return submitted
+
+    def run_ok(i):
+        return validate_simulation_outputs(work_files[i][0].abs_path, "prod")
+
+    results = run_packed(
+        len(work_files), k, submit_bundles, run_ok, config.general.update_rate, epoch_num, logger
+    )
+    logger.info(f"Finished simulations for epoch {epoch_num}")
+    return results
+
+
 def launch_epoch(
     config: conf.JobConfig, workspace: fs.AdaptiveWorkplace, epoch_num
 ) -> list[Tuple[int, str]]:
@@ -135,6 +250,17 @@ def launch_epoch(
             )
         ).filename
         work_files.append((rdir, topo, coords))
+
+    k = runs_per_gpu(config)
+    if k > 1:
+        if not (config.general.pre_epoch_heating and config.general.pre_epoch_equil):
+            raise ValueError(
+                "runs_per_gpu > 1 is implemented only with pre_epoch_heating and pre_epoch_equil both True"
+            )
+        return _launch_epoch_packed(config, work_files, epoch_num, k)
+    if local_ssd(config):
+        logger.warning("local_ssd is set but used only for packed epochs (runs_per_gpu > 1): runs write to their run "
+                       "folders")
 
     node_executor = submit.AutoExecutor(folder=config.slurm_log_dir)
     node_executor.update_parameters(

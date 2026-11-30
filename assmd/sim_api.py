@@ -1,8 +1,17 @@
 import errno
+import re
+import shutil
 import subprocess
 import os
+import threading
 import time
 from typing import Tuple
+
+# eagle's prolog creates <LOCAL_SSD_ROOT>/job_<SLURM_JOB_ID>_scratch for jobs submitted with --constraint=local_ssd
+# --tmp=<size> (quota = size; deleted by the epilog after the job). Module constants so tests can redirect them.
+LOCAL_SSD_ROOT = "/mnt/local"
+MDINFO_MIRROR_S = 300  # a run on local SSD copies its mdinfo to the run folder this often (progress stays visible)
+RUN_INPUTS = ("heating.in", "equil.in", "prod.in")  # read by launch_everything besides topology and coords
 
 
 def safe_chdir(directory):
@@ -25,6 +34,225 @@ def safe_chdir(directory):
     # If we get here, all retries failed
     print(f"Failed to change to directory {directory} after {max_retries} attempts")
     return False
+
+
+def _launch_everything_safe(working_directory, topology, coords) -> Tuple[int, str]:
+    """launch_everything for one run inside a bundle; an exception becomes a failed result instead of killing the
+    whole bundle."""
+    try:
+        return launch_everything(working_directory, topology, coords)
+    except Exception as e:  # noqa: BLE001 - reported back to the sampler as a failed run
+        return -1, f"Exception in {working_directory}: {e!r}"
+
+
+def local_ssd_dir():
+    """This job's node-local SSD folder, or None (job submitted without --constraint=local_ssd --tmp=..., or the
+    prolog did not create the folder). With None the runs write to their run folders exactly as before."""
+    job = os.environ.get("SLURM_JOB_ID")
+    if not job:
+        return None
+    d = os.path.join(LOCAL_SSD_ROOT, f"job_{job}_scratch")
+    return d if os.path.isdir(d) and os.access(d, os.W_OK | os.X_OK) else None
+
+
+def netcdf_frames(path):
+    """Number of frames (records) of a NetCDF classic or 64-bit-offset file (AMBER trajectories: CDF-2), read from
+    the header (bytes 4-7, big-endian numrecs); None for any other format."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+    if len(head) < 8 or head[:3] != b"CDF" or head[3] not in (1, 2):
+        return None
+    return int.from_bytes(head[4:8], "big")
+
+
+def expected_frames(mdin):
+    """Frames pmemd writes to the trajectory, nstlim // ntwx from an AMBER input file; None if either is missing."""
+    with open(mdin) as f:
+        txt = f.read()
+    nstlim, ntwx = re.search(r"\bnstlim\s*=\s*(\d+)", txt), re.search(r"\bntwx\s*=\s*(\d+)", txt)
+    if not (nstlim and ntwx) or int(ntwx.group(1)) == 0:
+        return None
+    return int(nstlim.group(1)) // int(ntwx.group(1))
+
+
+def _copy_verified(src, dst):
+    """Copy src -> dst through a temporary name next to dst, fsync, compare sizes, then rename (atomic: dst is either
+    the old file or the complete new one, never a partial copy)."""
+    tmp = os.path.join(os.path.dirname(dst), f".{os.path.basename(dst)}.from_ssd")
+    with open(src, "rb") as fi, open(tmp, "wb") as fo:
+        shutil.copyfileobj(fi, fo, 16 * 1024 * 1024)
+        fo.flush()
+        os.fsync(fo.fileno())
+    if os.path.getsize(tmp) != os.path.getsize(src):
+        raise OSError(f"size mismatch after copying {src} -> {tmp}")
+    os.replace(tmp, dst)
+
+
+def _mirror_mdinfo(local_dir, run_dir, stop):
+    """Copy local mdinfo to the run folder every MDINFO_MIRROR_S s. A stalled shared file system blocks only this
+    thread, never pmemd. (If it is stuck when the run ends, its late rename may leave an older mdinfo: mdinfo is
+    informational only, the sampler never reads it.)"""
+    src = os.path.join(local_dir, "mdinfo")
+    while not stop.wait(MDINFO_MIRROR_S):
+        try:
+            if os.path.exists(src):
+                _copy_verified(src, os.path.join(run_dir, "mdinfo"))
+        except OSError as e:
+            print(f"mdinfo mirror {run_dir}: {e!r}", flush=True)
+
+
+def launch_everything_local(working_directory, topology, coords, local_root) -> Tuple[int, str]:
+    """launch_everything on the node-local SSD.
+
+    Copies the run's inputs (RUN_INPUTS, topology, coords) to <local_root>/<run folder name>, runs heating ->
+    equilibration -> production there (mdinfo mirrored to the run folder), then copies every output back into the
+    run folder (_copy_verified), also after a failed run, so its logs are kept. The sampler checks the run folder
+    afterwards exactly as before (validate_simulation_outputs).
+    A production trajectory with a frame count other than nstlim // ntwx is reported as failed (status -1): a full
+    local quota makes pmemd lose NetCDF writes without exiting non-zero (seen on scratch on 2026-11-23).
+    """
+    run_dir = os.path.abspath(working_directory)
+    local_dir = os.path.join(local_root, os.path.basename(run_dir.rstrip("/")))
+    os.makedirs(local_dir)
+    local_name = {}
+    for f in (topology, coords):
+        local_name[f] = os.path.basename(f)
+        shutil.copyfile(f if os.path.isabs(f) else os.path.join(run_dir, f), os.path.join(local_dir, local_name[f]))
+    for f in RUN_INPUTS:
+        shutil.copyfile(os.path.join(run_dir, f), os.path.join(local_dir, f))
+    inputs = set(os.listdir(local_dir))
+
+    stop = threading.Event()
+    mirror = threading.Thread(target=_mirror_mdinfo, args=(local_dir, run_dir, stop), daemon=True)
+    mirror.start()
+    try:
+        status, desc = launch_everything(local_dir, local_name[topology], local_name[coords])
+    except Exception as e:  # noqa: BLE001 - still copy back whatever was written
+        status, desc = -1, f"Exception in {local_dir}: {e!r}"
+    finally:
+        stop.set()
+        mirror.join(timeout=120)
+
+    if status == 0:
+        want = expected_frames(os.path.join(local_dir, "prod.in"))
+        try:
+            got = netcdf_frames(os.path.join(local_dir, "prod_traj.nc"))
+        except OSError:  # no trajectory: fail the run, but still copy back the logs below
+            got = None
+        if want is not None and got != want:
+            status, desc = -1, f"prod_traj.nc on local SSD has {got} frames, expected {want} (nstlim/ntwx); {desc}"
+
+    copied = []
+    for name in sorted(os.listdir(local_dir)):
+        src = os.path.join(local_dir, name)
+        if name in inputs or not os.path.isfile(src):
+            continue
+        _copy_verified(src, os.path.join(run_dir, name))
+        copied.append(name)
+    return status, f"{desc} [ran on local SSD {local_dir}; copied back {len(copied)} files]"
+
+
+def _launch_everything_local_safe(working_directory, topology, coords, local_root) -> Tuple[int, str]:
+    """launch_everything_local for one run inside a bundle; an exception (e.g. a failed copy-back) becomes a failed
+    result, so the sampler retries the run."""
+    try:
+        return launch_everything_local(working_directory, topology, coords, local_root)
+    except Exception as e:  # noqa: BLE001
+        return -1, f"Exception (local SSD) in {working_directory}: {e!r}"
+
+
+def run_bundle_runs(runs) -> list:
+    """The part of launch_bundle after MPS is up: one process per run (fork), on the node-local SSD if this job has
+    a local-SSD folder (local_ssd_dir), else in the run folders. Returns one (status, description) per run."""
+    import multiprocessing as mp
+
+    local_root = local_ssd_dir()
+    if local_root:
+        print(f"launch_bundle: node-local SSD {local_root}: runs execute there, outputs copied back", flush=True)
+        target, args = _launch_everything_local_safe, [(*r, local_root) for r in runs]
+    else:
+        print("launch_bundle: no node-local SSD folder for this job: runs write to their run folders", flush=True)
+        target, args = _launch_everything_safe, runs
+    # close() + join() before leaving the with block: Pool.__exit__ calls terminate(), which takes the task queue's
+    # lock for good and SIGTERMs workers that are still alive. Workers forked from a submitit job inherit its
+    # "Bypassing signal SIGTERM" handler, so such a worker survives, waits for that lock forever and the bundle hangs
+    # until its time limit (seen 2026-11-25 in a test with two runs ending in the same second).
+    with mp.get_context("fork").Pool(processes=len(runs)) as pool:
+        results = pool.starmap(target, args)
+        pool.close()
+        pool.join()
+    return results
+
+
+def _mps_control(command: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["nvidia-cuda-mps-control"], input=command + "\n", text=True, capture_output=True
+    )
+
+
+def launch_bundle(runs) -> list:
+    """Run several simulations concurrently on the ONE GPU of this job through NVIDIA MPS.
+
+    runs: list of (working_directory, topology, coords); each run does exactly what launch_everything does
+    (heating -> equilibration -> production), in its own process (launch_everything changes directory).
+    Returns one (status, description) per run, in the order of `runs`.
+
+    Without MPS, time-sliced sharing of a GPU is ~3x SLOWER in total than one run per GPU (benchmark 2026-11-23),
+    so if the MPS daemon cannot be started this raises instead of running the bundle unshared.
+    The MPS pipe directory holds a UNIX socket, which NFS/Lustre cannot hold: it lives in /tmp (tmpfs on eagle's GPU
+    nodes, a few KB of the job's memory). One daemon per job; it only sees this job's GPU (CUDA_VISIBLE_DEVICES).
+    """
+    import multiprocessing as mp
+    import shutil
+    import tempfile
+
+    runs = [tuple(r) for r in runs]
+    job_id = os.environ.get("SLURM_JOB_ID", "nojob")
+    mps_root = tempfile.mkdtemp(prefix=f"assmd_mps_{job_id}_", dir="/tmp")
+    saved = {k: os.environ.get(k) for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY")}
+    os.environ["CUDA_MPS_PIPE_DIRECTORY"] = os.path.join(mps_root, "pipe")
+    os.environ["CUDA_MPS_LOG_DIRECTORY"] = os.path.join(mps_root, "log")
+    os.makedirs(os.environ["CUDA_MPS_PIPE_DIRECTORY"])
+    os.makedirs(os.environ["CUDA_MPS_LOG_DIRECTORY"])
+    started = False
+    try:
+        r = subprocess.run(["nvidia-cuda-mps-control", "-d"], text=True, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"nvidia-cuda-mps-control -d failed ({r.returncode}): {r.stderr.strip()}")
+        started = True
+        for _ in range(15):  # wait until the control daemon answers
+            if _mps_control("get_server_list").returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("MPS control daemon does not answer")
+        print(
+            f"launch_bundle: {len(runs)} runs on GPU {os.environ.get('CUDA_VISIBLE_DEVICES', '?')} via MPS "
+            f"(pipe {os.environ['CUDA_MPS_PIPE_DIRECTORY']})",
+            flush=True,
+        )
+        for wd, _, _ in runs:
+            print(f"launch_bundle:   {wd}", flush=True)
+        results = run_bundle_runs(runs)
+        print(f"launch_bundle: results {[res[0] for res in results]}", flush=True)
+        return results
+    finally:
+        if started:
+            servers = _mps_control("get_server_list").stdout.split()
+            print(f"launch_bundle: MPS servers used {servers}", flush=True)
+            _mps_control("quit")
+            time.sleep(2)
+        log = os.path.join(mps_root, "log", "control.log")
+        if os.path.exists(log):
+            with open(log) as f:
+                tail = f.readlines()[-5:]
+            print("launch_bundle: MPS control.log tail:\n" + "".join(tail), flush=True)
+        shutil.rmtree(mps_root, ignore_errors=True)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def launch_prod(working_directory, topology, coords) -> Tuple[int, str]:

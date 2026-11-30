@@ -8,7 +8,6 @@ Created on Thu Mar 27 10:44:02 2025
 
 import os
 import gc
-import shutil
 import time
 import logging
 import glob
@@ -113,7 +112,7 @@ def verify_trajectory(
 
         # Check number of frames
         n_frames = traj.n_frames
-        if n_frames != expected_frames/10:
+        if n_frames != expected_frames / 10:
             return False, f"Expected {expected_frames} frames, found {n_frames}"
 
         # Basic sanity checks
@@ -177,20 +176,32 @@ def validate_simulation_directories(
 
         # register found files
         # not do that if they exists in registry due to restart
-        if not workspace.get_files_by_tags([f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"]):
-            workspace.add_file(
-                files[0]["log"],
-                tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"],
+        try:
+            workspace.get_files_by_tags(
+                [f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"]
             )
-        if not workspace.get_files_by_tags([f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"]):
+        except Exception:
             workspace.add_file(
-                files[0]["traj"],
-                tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"],
+                    files[0]["log"],
+                    tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_log"],
             )
-        if not workspace.get_files_by_tags([f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"]):
+        try:
+            workspace.get_files_by_tags(
+                [f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"]
+            )
+        except Exception:
             workspace.add_file(
-                files[0]["coords"],
-                tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"],
+                    files[0]["traj"],
+                    tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_traj"],
+            )
+        try:
+            workspace.get_files_by_tags(
+                [f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"]
+            )
+        except Exception:
+            workspace.add_file(
+                    files[0]["coords"],
+                    tags=[f"seed_{seed_num}", f"run_epoch_{epoch_num}", "prod_restart"],
             )
 
         # Check trajectory
@@ -374,7 +385,7 @@ def validateEpoch(workspace, config, epoch_num, prod_num_frames, submitit_result
 def uniq_sort(array):
     n = array.shape[0]
     if n == 1:
-        return np.array([0])
+        return [0]  # a list, so that `* mult` below repeats it (np.array([0]) * mult stayed one element)
     if n == 0:
         return np.array([])
     diff = array[:, None, :] - array[None, :, :]
@@ -383,6 +394,60 @@ def uniq_sort(array):
     avg_distances = np.sum(dist_matrix, axis=1) / (n - 1)
     sorted_idx = np.argsort(avg_distances)[::-1]
     return list(sorted_idx)
+
+
+# Stride with which production trajectories are loaded for the projections (prod_projection.npy,
+# dihedrals.npy). A selected frame index refers to this strided array: index k = 0-based frame
+# PROJECTION_STRIDE * k of the production trajectory.
+PROJECTION_STRIDE = 10
+# Largest allowed |difference| (projection units, Angstrom for ligand-CA distances) between the
+# projection of an extracted respawn structure and the projection row it was selected from.
+# Measured: the selected frame ~1e-7; a neighbouring 10 ps frame >= 0.8 (DhaA-DBE, LinB-BRI, all k).
+RESPAWN_CHECK_TOL = 1e-3
+
+
+def extract_respawn_frame(topo_path, traj_path, strided_idx, crd_path, stride=PROJECTION_STRIDE):
+    """Write 0-based frame stride * strided_idx of traj_path as an AMBER restart.
+
+    Reads exactly one frame (cpptraj trajin <start> <stop> with start = stop, 1-based), so the
+    result does not depend on how cpptraj interprets a stride argument. (The previous code used
+    'trajin <traj> 10' + 'onlyframes k+1': in cpptraj the 10 is the START frame, so it wrote
+    0-based frame k + 9; without the 10 it wrote frame k. Both differ from frame 10 k.)"""
+    frame_1based = stride * int(strided_idx) + 1
+    cpptraj_input = (
+        f"parm {topo_path}\n"
+        f"trajin {traj_path} {frame_1based} {frame_1based}\n"
+        f"trajout {crd_path} restart\n"
+        "run\nquit\n"
+    )
+    # script name must not contain "respawn": recovery mode registers such files in a respawn folder as coords
+    script = os.path.join(os.path.dirname(os.path.abspath(crd_path)), "extract_frame.cpptraj")
+    with open(script, "w") as f:
+        f.write(cpptraj_input)
+    try:
+        subprocess.run(["cpptraj", "-i", script], check=True)
+    finally:
+        os.remove(script)
+    if not os.path.isfile(crd_path):
+        raise RuntimeError(f"cpptraj did not write {crd_path}")
+    return frame_1based
+
+
+def check_respawn_frame(crd_path, topo_path, expected_row, projection_fn, tol=RESPAWN_CHECK_TOL):
+    """Projection of the written restart must equal the projection row the frame was selected from.
+
+    Raises RuntimeError otherwise; returns the largest absolute difference."""
+    got = np.asarray(projection_fn(pt.load(crd_path, top=topo_path)))[0]
+    expected = np.asarray(expected_row)
+    if got.shape != expected.shape:
+        raise RuntimeError(f"{crd_path}: projection shape {got.shape} != {expected.shape}")
+    max_diff = float(np.max(np.abs(got - expected)))
+    if not max_diff <= tol:  # also catches NaN
+        raise RuntimeError(
+            f"{crd_path}: respawn structure is not the selected frame "
+            f"(max |projection difference| {max_diff:.4g} > {tol})"
+        )
+    return max_diff
 
 
 def processSimulations(
@@ -433,7 +498,7 @@ def processSimulations(
         )
         print(topo)
         print(crds)
-        traj = pt.load(crds.abs_path, top=topo.abs_path, stride=10)
+        traj = pt.load(crds.abs_path, top=topo.abs_path, stride=PROJECTION_STRIDE)
         # project trajectory
         projected_traj = projectTrajectory(traj)
         protein_dih_projection = proteinProjection(traj)
@@ -487,7 +552,7 @@ def processSimulations(
         )
     del featurized_trajs
     gc.collect()
-    
+
     # microstate clustering with kmeansminibatch
     concatenated_trajs = np.concatenate([x[1] for x in processed_trajs])
     if config.ligand_model.num_micro == -1:
@@ -600,7 +665,7 @@ def processSimulations(
     spawncounts_mapped[core_set] = spawncounts
     assignments_mapped = np.ones(num_micro) * -1
     assignments_mapped[core_set] = coarse_msm.assignments[core_idx]
-    
+
     dihedral_trajs = {}
     for e in range(1, epoch_num + 1):
         for i in range(config.general.num_seeds):
@@ -610,7 +675,9 @@ def processSimulations(
                 )
             )
             array = np.load(arr_path.abs_path)
-            parent_dir = workspace.get_files(workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])).abs_path
+            parent_dir = workspace.get_files(
+                workspace.get_files_by_tags([f"run_dir_epoch_{e}", f"run_seed_{i}"])
+            ).abs_path
             dihedral_trajs[parent_dir] = array
 
     frame_selection = []
@@ -675,7 +742,15 @@ def processSimulations(
                         [f"run_epoch_{e}", f"seed_{i}", "prod_traj"]
                     )
                 )
-                
+                # projection rows the frames were selected from (same seed / epoch tags)
+                source_projection = np.load(
+                    workspace.get_files(
+                        workspace.get_files_by_tags(
+                            [f"seed_{i}", f"run_epoch_{e}", "prod_projection"]
+                        )
+                    ).abs_path
+                )
+
                 # Process frames using cpptraj
                 for frame in respawn_by_source_sim[respawn_dir.abs_path]:
                     print(frame)
@@ -701,32 +776,27 @@ def processSimulations(
                         os.path.join(dir_path, topo.filename),
                         tags=["topology", f"seed_{seed_num}", f"epoch_{epoch_num}"],
                     )
-                    
-                    # Use cpptraj to extract specific frame
+
+                    # Extract the selected frame (strided index frame[2]) and check it
                     crd_path = os.path.join(dir_path, "selected_respawn.rst")
-                    cpptraj_input = f"""
-    parm {topo.abs_path}
-    trajin {traj.abs_path} 10
-    trajout {crd_path} restart onlyframes {frame[2]+1}
-    run
-    quit
-    """
-                    cpptraj_script = os.path.join(dir_path, "extract_frame.cpptraj")
-                    with open(cpptraj_script, 'w') as f:
-                        f.write(cpptraj_input)
-                    
-                    # Run cpptraj
-                    subprocess.run(['cpptraj', '-i', cpptraj_script], check=True)
-                    
-                    # Clean up script
-                    os.remove(cpptraj_script)
-                    
+                    frame_1based = extract_respawn_frame(
+                        topo.abs_path, traj.abs_path, frame[2], crd_path
+                    )
+                    max_diff = check_respawn_frame(
+                        crd_path, topo.abs_path, source_projection[frame[2]],
+                        projectTrajectory,
+                    )
+                    logger.info(
+                        f"Respawn {dir_name}: frame {frame_1based} (1-based) of "
+                        f"{traj.abs_path}; projection check max |diff| {max_diff:.2e}"
+                    )
+
                     workspace.add_file(
                         crd_path,
                         tags=[f"seed_{seed_num}", "coords", f"epoch_{epoch_num}"],
                     )
                     seed_num += 1
-                
+
                 gc.collect()
 
     if workspace.check_all_files():

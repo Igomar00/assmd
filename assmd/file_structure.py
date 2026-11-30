@@ -6,7 +6,6 @@ Dataclases for file menagement in adaptive sampling protocol
 @author: igor
 """
 import os
-import sys
 import shutil
 import time
 from numpy import any
@@ -27,7 +26,7 @@ def safe_copy(src, dest):
         else:
             time.sleep(times[attempt])
             attempt += 1
-    raise Exception(f"safe copy of {src} to {dest} failed")
+    raise RuntimeError(f"safe copy of {src} to {dest} failed")
 
 
 class FileBase:
@@ -57,8 +56,9 @@ class FileBase:
 class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of file records, but i am too lazy to resolve it
     def __init__(self, root: str):
         if not os.path.exists(root):
-            print(f"Given working directory location doesnt exist: {root}")
-            sys.exit(1)
+            raise FileNotFoundError(
+                f"Given working directory location doesnt exist: {root}"
+            )
         self.root = FileBase(0, root)
         self.next_id = 1
         self.files = {0: self.root}
@@ -75,8 +75,9 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
 
     def add_file(self, path: str, tags, protected: bool = False) -> int:
         if not os.path.exists(path):
-            print(f"Given path for file registration doesnt exist: {path}")
-            sys.exit(1)
+            raise FileNotFoundError(
+                f"Given path for file registration doesnt exist: {path}"
+            )
         fh = FileBase(self.next_id, path)
         self.next_id += 1
         self.files[fh.fid] = fh
@@ -101,16 +102,17 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
     def get_files_by_tags(self, tags, logic: Literal["or", "and", "contains"] = "and"):
         if isinstance(tags, str):
             tags = [tags]
-        
+
         if logic == "and":
             if any([t not in self.tag_dict for t in tags]):
-                return None
-        
+                raise RuntimeError(
+                    "some of the tags are not present in any of registered files"
+                )
+
         selected_fids = set()
         if logic == "contains":
             if len(tags) > 1:
-                print('Warning: mode "contains" works with only single tag')
-                return set()
+                raise RuntimeError('"contains" works with single tag ')
             for tag in self.tag_dict:
                 if tags[0] in tag:
                     selected_fids |= self.tag_dict[tag]
@@ -125,16 +127,20 @@ class AdaptiveWorkplace:  # this system is weak when it comes to redundancy of f
         if len(selected_fids) == 1:
             selected_fids = list(selected_fids)[0]
         elif len(selected_fids) == 0:
-            return None
+            raise RuntimeError(f'tags {tags} with logic "{logic}" dont match any file')
         return selected_fids
 
     def get_files(self, fids):
         if isinstance(fids, int):
-            if fids not in self.files: return None
-            return self.files[fids]
+            try:
+                return self.files[fids]
+            except KeyError:
+                raise KeyError(f"Given ID {fids} does not point to a file")
         else:
-            if any([f in self.files for f in fids]): return None
-            return [self.files[fid] for fid in fids]
+            try:
+                return [self.files[fid] for fid in fids]
+            except KeyError:
+                raise KeyError("One or more of requested IDs does not point to a file")
 
     def check_all_files(self) -> bool:
         state = []

@@ -6,10 +6,12 @@ Created on Thu Mar 27 13:51:42 2025
 @author: igor
 """
 
+import re
 import sys
 import logging
 import argparse
 import submitit as submit
+from time import sleep
 
 from assmd import config as conf
 from assmd import sim_runner as sr
@@ -52,7 +54,27 @@ def main():
         type=str,
         help="Path to config file (required when using --recover mode)",
     )
+    parser.add_argument(
+        "--runs-per-gpu",
+        type=int,
+        default=None,
+        help="Override slurm_node.runs_per_gpu (simulations sharing one GPU via MPS); needed when restarting from a "
+        "checkpoint, which stores the config. Saved into all later checkpoints.",
+    )
+    parser.add_argument(
+        "--local-ssd",
+        type=str,
+        default=None,
+        help="Override slurm_node.local_ssd: --tmp size of the node-local SSD for bundle jobs (e.g. 100G; 'off' to "
+        "disable). Packed epochs only. Like --runs-per-gpu it is saved into all later checkpoints.",
+    )
     args = parser.parse_args()
+    if args.runs_per_gpu is not None and args.runs_per_gpu < 1:
+        parser.error("--runs-per-gpu must be >= 1")
+    if args.local_ssd is not None and args.local_ssd.lower() != "off" and not re.fullmatch(
+        r"[1-9][0-9]*[MGT]", args.local_ssd
+    ):
+        parser.error("--local-ssd must look like 100G (number + M/G/T) or be 'off'")
     log_path = args.log
 
     logging.basicConfig(
@@ -80,6 +102,7 @@ def main():
             slurm_account=job_def.slurm_master.account,
         )
         init_job = init_executor.submit(ws.prepare_first_epoch, job_def)
+        sleep(30)
         workspace = init_job.result()
 
         start_epoch = 1
@@ -117,6 +140,13 @@ def main():
         chkpoint = chk.Checkpoint.load(chk_file)
         start_epoch, job_def, workspace = chk.resume_from_checkpoint(chkpoint)
 
+    if args.runs_per_gpu is not None:
+        job_def.slurm_node.runs_per_gpu = args.runs_per_gpu
+    logger.info(f"Simulations per GPU job (runs_per_gpu): {sr.runs_per_gpu(job_def)}")
+    if args.local_ssd is not None:
+        job_def.slurm_node.local_ssd = None if args.local_ssd.lower() == "off" else args.local_ssd
+    logger.info(f"Node-local SSD for bundle jobs (local_ssd): {sr.local_ssd(job_def) or 'off'}")
+
     parsing_executor = submit.AutoExecutor(folder=job_def.slurm_log_dir)
     parsing_executor.update_parameters(
         timeout_min=job_def.slurm_master.time,
@@ -144,6 +174,7 @@ def main():
             ap.processSimulations, job_def, log_path, workspace, job_results, epoch_num
         )
         # print(len(workspace.files.keys()))
+        sleep(30)
         workspace = job.result()
         chkpoint = chk.Checkpoint(log_path, job_def, workspace, epoch_num, "processed")
         chkpoint.save()

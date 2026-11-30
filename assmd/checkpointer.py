@@ -17,6 +17,7 @@ from assmd import file_structure as fs
 from assmd import adaptive_processing as ap
 from assmd import workspace as ws
 from typing import Literal, Tuple, Optional
+from time import sleep
 
 
 class Checkpoint:
@@ -92,6 +93,7 @@ def resume_from_checkpoint(chkpoint: Checkpoint):
             chkpoint.submitit_results,
             epoch_num,
         )
+        sleep(20)
         workspace = job.result()
         stage = "processed"
     if stage == "processed":
