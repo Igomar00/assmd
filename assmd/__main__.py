@@ -6,6 +6,7 @@ Created on Thu Mar 27 13:51:42 2025
 @author: igor
 """
 
+import os
 import re
 import sys
 import logging
@@ -66,7 +67,34 @@ def main():
         help="Override slurm_node.local_ssd: --tmp size of the node-local SSD for bundle jobs (e.g. 100G; 'off' to "
         "disable). Packed epochs only. Like --runs-per-gpu it is saved into all later checkpoints.",
     )
+    parser.add_argument(
+        "--mps-thread-percentage",
+        type=int,
+        default=None,
+        help="Override slurm_node.mps_thread_percentage: CUDA_MPS_ACTIVE_THREAD_PERCENTAGE of every run in a bundle "
+        "(1-100; 0 = no cap). Results depend on it: keep it fixed for a campaign. Saved into all later checkpoints.",
+    )
+    parser.add_argument(
+        "--node-time",
+        type=int,
+        default=None,
+        help="Override slurm_node.time: time limit of the simulation jobs in minutes (a checkpoint stores the old one). "
+        "Saved into all later checkpoints.",
+    )
+    parser.add_argument(
+        "--stop-after-epoch",
+        type=int,
+        default=None,
+        help="Stop after this epoch's simulations and processing, before the next epoch's run folders are made; "
+        "resume later with -r <working_dir>/<N>_processed.chkpoint. Not stored in checkpoints.",
+    )
     args = parser.parse_args()
+    if args.stop_after_epoch is not None and args.stop_after_epoch < 1:
+        parser.error("--stop-after-epoch must be >= 1")
+    if args.mps_thread_percentage is not None and not 0 <= args.mps_thread_percentage <= 100:
+        parser.error("--mps-thread-percentage must be 0-100")
+    if args.node_time is not None and args.node_time < 1:
+        parser.error("--node-time must be >= 1 (minutes)")
     if args.runs_per_gpu is not None and args.runs_per_gpu < 1:
         parser.error("--runs-per-gpu must be >= 1")
     if args.local_ssd is not None and args.local_ssd.lower() != "off" and not re.fullmatch(
@@ -136,8 +164,11 @@ def main():
     elif args.restart:
         chk_file = args.restart
         chkpoint = chk.Checkpoint.load(chk_file)
+        first_epoch = chkpoint.epoch_num + (chkpoint.stage != "presim")  # postsim/processed: that epoch is done
+        if args.stop_after_epoch is not None and args.stop_after_epoch < first_epoch:
+            parser.error(f"--stop-after-epoch {args.stop_after_epoch}: {chk_file} continues with epoch {first_epoch}")
         logger.info(f"USING OS ENTROPY VALUE: {conf.campaign_entropy(chkpoint.config)}")
-        start_epoch, job_def, workspace = chk.resume_from_checkpoint(chkpoint)
+        start_epoch, job_def, workspace = chk.resume_from_checkpoint(chkpoint, os.path.abspath(log_path))
 
     if args.runs_per_gpu is not None:
         job_def.slurm_node.runs_per_gpu = args.runs_per_gpu
@@ -145,8 +176,18 @@ def main():
     if args.local_ssd is not None:
         job_def.slurm_node.local_ssd = None if args.local_ssd.lower() == "off" else args.local_ssd
     logger.info(f"Node-local SSD for bundle jobs (local_ssd): {sr.local_ssd(job_def) or 'off'}")
+    if args.mps_thread_percentage is not None:
+        job_def.slurm_node.mps_thread_percentage = args.mps_thread_percentage or None
+    logger.info(f"MPS thread cap per run (mps_thread_percentage): {sr.mps_thread_percentage(job_def) or 'none'}")
+    if args.node_time is not None:
+        job_def.slurm_node.time = args.node_time
+    logger.info(f"Simulation job time limit (slurm_node.time): {job_def.slurm_node.time} min")
 
-    for epoch_num in range(start_epoch, job_def.general.num_epoch + 1):
+    last_epoch = job_def.general.num_epoch
+    if args.stop_after_epoch is not None:
+        last_epoch = min(last_epoch, args.stop_after_epoch)
+        logger.info(f"Stopping after epoch {last_epoch} (--stop-after-epoch; campaign has {job_def.general.num_epoch})")
+    for epoch_num in range(start_epoch, last_epoch + 1):
         chkpoint = chk.Checkpoint(log_path, job_def, workspace, epoch_num, "presim")
         chkpoint.save()
         job_results = sr.launch_epoch(job_def, workspace, epoch_num)
@@ -157,10 +198,16 @@ def main():
         workspace = chk.run_processing(job_def, log_path, workspace, job_results, epoch_num)
         chkpoint = chk.Checkpoint(log_path, job_def, workspace, epoch_num, "processed")
         chkpoint.save()
-        if epoch_num != job_def.general.num_epoch:
+        if epoch_num != last_epoch:
             logger.info(f"preparing run files for epoch {epoch_num+1}")
             ws.prepare_epoch_run(job_def, workspace, epoch_num + 1)
-    logger.info("ASSMD COMPLETED WITH HIGH CHANCE OF SUCCESS")
+    if last_epoch < job_def.general.num_epoch:
+        logger.info(
+            f"ASSMD STOPPED AFTER EPOCH {last_epoch} AS REQUESTED: resume with "
+            f"-r {os.path.join(job_def.working_dir, f'{last_epoch}_processed.chkpoint')}"
+        )
+    else:
+        logger.info("ASSMD COMPLETED WITH HIGH CHANCE OF SUCCESS")
 
 
 if __name__ == "__main__":

@@ -65,7 +65,9 @@ def run_processing(config: conf.JobConfig, log_path, workspace, submitit_results
     return job.result()
 
 
-def resume_from_checkpoint(chkpoint: Checkpoint):
+def resume_from_checkpoint(chkpoint: Checkpoint, log_path=None):
+    """Continue from a checkpoint: (epoch to run next, config, workspace). From postsim the epoch is processed first,
+    logging to log_path (the resumed run's log) or, if not given, to the log stored in the checkpoint."""
     logger = logging.getLogger(__name__)
     config = chkpoint.config
     epoch_num = chkpoint.epoch_num
@@ -83,7 +85,7 @@ def resume_from_checkpoint(chkpoint: Checkpoint):
         return epoch_num, config, workspace
 
     if stage == "postsim":
-        workspace = run_processing(config, chkpoint.log, workspace, chkpoint.submitit_results, epoch_num)
+        workspace = run_processing(config, log_path or chkpoint.log, workspace, chkpoint.submitit_results, epoch_num)
         stage = "processed"
     if stage == "processed":
         ws.prepare_epoch_run(config, workspace, epoch_num + 1)

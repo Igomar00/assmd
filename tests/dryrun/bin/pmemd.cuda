@@ -87,5 +87,6 @@ pt.write_traj(opts["-x"], traj, overwrite=True)
 pt.write_traj(opts["-r"], traj[-1:], format="restart", overwrite=True)
 os.replace(opts["-r"] + ".1", opts["-r"])  # pytraj appends the frame number to restart files
 with open(opts["-o"], "w") as f:
-    f.write(f"fake pmemd.cuda {' '.join(argv)}\n{stage}: {len(frames)} frames, seed {seed}\n")
+    f.write(f"fake pmemd.cuda {' '.join(argv)}\n{stage}: {len(frames)} frames, seed {seed}, "
+            f"MPS thread cap {os.environ.get('CUDA_MPS_ACTIVE_THREAD_PERCENTAGE', 'none')}\n")
     f.write("|  Total wall time:           1    seconds     0.00 hours\n")

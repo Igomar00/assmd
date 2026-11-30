@@ -391,6 +391,57 @@ def test_init_rejects_protocol_with_fixed_seed():
         raise AssertionError("a protocol with a fixed ig was accepted")
 
 
+def _record_cap(wd, top, crd):
+    return 0, os.environ.get("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "unset")
+
+
+def test_bundle_passes_mps_thread_cap_to_runs():
+    # spec: with mps_thread_percentage every run process sees CUDA_MPS_ACTIVE_THREAD_PERCENTAGE; afterwards the bundle's
+    # own environment is restored; without it the variable stays unset
+    saved = sa.launch_everything, os.environ.get("PATH"), os.environ.pop("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", None)
+    sa.launch_everything = _record_cap  # run_bundle_runs calls it through _launch_everything_safe
+    os.environ["PATH"] = os.path.join(HERE, "dryrun", "bin") + ":" + saved[1]  # fake MPS control daemon
+    job = os.environ.pop("SLURM_JOB_ID", None)  # no local-SSD folder: runs in their folders
+    try:
+        with TmpDir() as d:
+            runs = [(d, "t", "c")] * 3
+            assert [r[1] for r in sa.launch_bundle(runs, None, 25)] == ["25"] * 3
+            assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in os.environ
+            assert [r[1] for r in sa.launch_bundle(runs)] == ["unset"] * 3
+    finally:
+        sa.launch_everything = saved[0]
+        os.environ["PATH"] = saved[1]
+        if job is not None:
+            os.environ["SLURM_JOB_ID"] = job
+
+
+def test_mps_cap_config_and_old_checkpoint():
+    node = dict(partition="p", time=10, output="o", name="n", qos="q", cluster="eagle", account="a")
+    assert conf.SlurmConfig(**node).mps_thread_percentage is None
+    assert conf.SlurmConfig(**node, mps_thread_percentage=25).mps_thread_percentage == 25
+    for bad in (0, 101):
+        try:
+            conf.SlurmConfig(**node, mps_thread_percentage=bad)
+        except Exception:
+            continue
+        raise AssertionError(f"mps_thread_percentage={bad} accepted")
+    chk = "/mnt/storage_5/scratch/pl0252-02/asmd/asmd_runs/linb-wt_be/workdir/1_presim.chkpoint"
+    if os.path.exists(chk):
+        with open(chk, "rb") as f:
+            cfg = pickle.load(f).config  # written before the option existed
+        assert sr.mps_thread_percentage(cfg) is None
+        cfg.slurm_node.mps_thread_percentage = 25  # what --mps-thread-percentage does after loading
+        assert sr.mps_thread_percentage(cfg) == 25
+
+
+def test_cli_rejects_bad_cap_and_time():
+    import subprocess
+    for args in (["--mps-thread-percentage", "101"], ["--node-time", "0"], ["--stop-after-epoch", "0"]):
+        r = subprocess.run([sys.executable, "-m", "assmd", "-r", "x.chkpoint", "-l", os.devnull, *args],
+                           capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=os.path.dirname(HERE)))
+        assert r.returncode == 2 and "must be" in r.stderr, (args, r.stderr[-300:])
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

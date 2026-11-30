@@ -254,7 +254,7 @@ def ssd_bytes(size: str) -> int:
     return int(size[:-1]) * 1024 ** "MGT".index(size[-1]) * 1024 ** 2
 
 
-def launch_bundle(runs, local_ssd_size=None) -> list:
+def launch_bundle(runs, local_ssd_size=None, mps_thread_percentage=None) -> list:
     """Run several simulations concurrently on the ONE GPU of this job through NVIDIA MPS.
 
     runs: list of (working_directory, topology, coords); each run does exactly what launch_everything does
@@ -266,6 +266,8 @@ def launch_bundle(runs, local_ssd_size=None) -> list:
     local_ssd_size: the --tmp the job requested (e.g. '100G'). If the job's local-SSD folder exists but its file system
     has less free space than that (SLURM does not guarantee it: other users' data, gpu13 2026-11-26), every run is
     reported failed without starting, so the sampler retries them.
+    mps_thread_percentage: if set, every run may use at most this percentage of the GPU's SMs
+    (CUDA_MPS_ACTIVE_THREAD_PERCENTAGE, inherited by the pmemd processes; their mdout reports the SMs they see).
     The MPS pipe directory holds a UNIX socket, which NFS/Lustre cannot hold: it lives in /tmp (tmpfs on eagle's GPU
     nodes, a few KB of the job's memory). One daemon per job; it only sees this job's GPU (CUDA_VISIBLE_DEVICES).
     """
@@ -280,7 +282,10 @@ def launch_bundle(runs, local_ssd_size=None) -> list:
             return [(-1, msg)] * len(runs)
     job_id = os.environ.get("SLURM_JOB_ID", "nojob")
     mps_root = tempfile.mkdtemp(prefix=f"assmd_mps_{job_id}_", dir="/tmp")
-    saved = {k: os.environ.get(k) for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY")}
+    saved = {k: os.environ.get(k) for k in ("CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_LOG_DIRECTORY",
+                                            "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE")}
+    if mps_thread_percentage:
+        os.environ["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(int(mps_thread_percentage))
     os.environ["CUDA_MPS_PIPE_DIRECTORY"] = os.path.join(mps_root, "pipe")
     os.environ["CUDA_MPS_LOG_DIRECTORY"] = os.path.join(mps_root, "log")
     os.makedirs(os.environ["CUDA_MPS_PIPE_DIRECTORY"])
@@ -299,7 +304,7 @@ def launch_bundle(runs, local_ssd_size=None) -> list:
             raise RuntimeError("MPS control daemon does not answer")
         print(
             f"launch_bundle: {len(runs)} runs on GPU {os.environ.get('CUDA_VISIBLE_DEVICES', '?')} via MPS "
-            f"(pipe {os.environ['CUDA_MPS_PIPE_DIRECTORY']})",
+            f"(pipe {os.environ['CUDA_MPS_PIPE_DIRECTORY']}, thread cap {mps_thread_percentage or 'none'} %)",
             flush=True,
         )
         for wd, _, _ in runs:

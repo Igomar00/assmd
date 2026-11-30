@@ -64,6 +64,7 @@ def main():
     p.add_argument("--qos", default="normal")
     p.add_argument("--account", default="pl0252-02")
     p.add_argument("--timeout", type=int, default=3600)
+    p.add_argument("--assmd-args", default="", help="extra arguments of python -m assmd, e.g. '--mps-thread-percentage 25'")
     a = p.parse_args()
     a.code, a.out = os.path.abspath(a.code), os.path.abspath(a.out)
     a.toy = a.toy and os.path.abspath(a.toy)  # the sampler changes directory before it reads the seeds
@@ -91,6 +92,7 @@ def main():
         args = ["-c", os.path.join(a.out, "dryrun.yml"), "-l", os.path.join(a.out, "assmd.log")]
         out_name = "run.out"
     with open(os.path.join(a.out, out_name), "w") as out:
+        args += a.assmd_args.split()
         r = subprocess.run([sys.executable, "-m", "assmd", *args], env=env, cwd=a.out, stdin=subprocess.DEVNULL,
                            stdout=out, stderr=subprocess.STDOUT, timeout=a.timeout)
     print(f"python -m assmd {' '.join(args)} -> exit {r.returncode} (output: {os.path.join(a.out, out_name)})")

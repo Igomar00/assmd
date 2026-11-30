@@ -35,6 +35,23 @@ if [ "${1:-}" == "--dryrun" ]; then
     echo "== inputs carry the logged seed (epoch 1, seed 4, heating, attempt 2)"
     want=$(grep "seed 4 attempt 2: pmemd ig" "$OUT/failures/assmd.log" | head -1 | sed -E "s/.*'heating': ([0-9]+).*/\1/")
     grep -q "ig = $want," "$OUT/failures/workdir/epoch_1_runs/seed_4/heating.in" && echo "ok (ig = $want)" || { echo "seed not in input"; status=1; }
+    echo "== stop after epoch 2, then resume from 2_processed: must reproduce clean_A"
+    run --toy "$TOY" --out "$OUT/stopped" --assmd-args "--stop-after-epoch 2"
+    grep -q "STOPPED AFTER EPOCH 2" "$OUT/stopped/assmd.log" && [ ! -e "$OUT/stopped/workdir/epoch_3_runs" ] \
+        && echo "stopped cleanly after epoch 2" || { echo "did not stop cleanly"; status=1; }
+    # expected to fail: call the harness directly (run() would record the failure as a test failure)
+    if python -I "$D/run_dryrun.py" --code "$ROOT" --kmeans-seed "" --out "$OUT/stopped" --restart 2_processed.chkpoint \
+            --assmd-args "--stop-after-epoch 2" >/dev/null 2>&1; then
+        echo "a stop before the checkpoint's next epoch was accepted"; status=1
+    else
+        grep -q "continues with epoch 3" "$OUT/stopped/run_2_processed.chkpoint.out" && echo "stop before the next epoch refused" \
+            || { echo "refused, but not with the expected message"; status=1; }
+    fi
+    [ ! -e "$OUT/stopped/workdir/epoch_3_runs" ] || { echo "the refused call changed the workdir"; status=1; }
+    run --out "$OUT/stopped" --restart 2_processed.chkpoint
+    grep -q "ASSMD COMPLETED" "$OUT/stopped/assmd_2_processed.chkpoint.log" || { echo "resume did not complete"; status=1; }
+    python "$D/compare_dryruns.py" "$OUT/clean_A" "$OUT/stopped" | grep -E "^(files|dumps|registry):" | tee "$OUT/stop_cmp.txt"
+    [ "$(grep -c identical "$OUT/stop_cmp.txt")" = 3 ] || { echo "stop + resume did not reproduce the run"; status=1; }
     echo "== restart clean_B from 2_presim: must reproduce clean_A (log lines differ: the restart log starts at epoch 2)"
     W="$OUT/clean_B/workdir"
     rm -rf "$W"/epoch_2_respawn "$W"/epoch_3_runs "$W"/epoch_3_respawn "$W"/2_postsim.chkpoint "$W"/2_processed.chkpoint \

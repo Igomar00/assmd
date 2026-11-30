@@ -132,6 +132,12 @@ def local_ssd(config: conf.JobConfig):
     return getattr(config.slurm_node, "local_ssd", None) or None
 
 
+def mps_thread_percentage(config: conf.JobConfig):
+    """CUDA_MPS_ACTIVE_THREAD_PERCENTAGE of the runs in a bundle, or None (no cap). Checkpoints written before this
+    option existed hold a config without the field: None."""
+    return getattr(config.slurm_node, "mps_thread_percentage", None) or None
+
+
 def local_ssd_parameters(ssd) -> dict:
     """submitit parameters for eagle's managed node-local SSD: #SBATCH --constraint=local_ssd and --tmp=<ssd>.
     The prolog then creates /mnt/local/job_<SLURM_JOB_ID>_scratch, which sim_api.launch_bundle uses."""
@@ -294,6 +300,7 @@ def launch_epoch(
 
     k = runs_per_gpu(config)
     ssd = local_ssd(config)
+    cap = mps_thread_percentage(config)
     if config.general.pre_epoch_heating and config.general.pre_epoch_equil:
         if k > 1:
             node = config.slurm_node
@@ -301,9 +308,10 @@ def launch_epoch(
                 f"Packed epoch {epoch_num}: {len(work_files)} runs, {k} per GPU via MPS, "
                 f"{len(make_bundles(list(range(len(work_files))), k))} bundle jobs "
                 f"({node.ncpus * k} CPUs, {node.memory_gb * k if node.memory_gb else 'default'} GB each, "
-                f"local SSD {'--tmp=' + ssd if ssd else 'off'})"
+                f"local SSD {'--tmp=' + ssd if ssd else 'off'}, MPS thread cap {cap or 'none'} %, "
+                f"time limit {node.time} min)"
             )
-            outputs = _run_stage(config, work_files, epoch_num, k, lambda runs: (sa.launch_bundle, runs, ssd), "prod",
+            outputs = _run_stage(config, work_files, epoch_num, k, lambda runs: (sa.launch_bundle, runs, ssd, cap), "prod",
                                  sa.PMEMD_STAGES)
         else:
             outputs = _run_stage(config, work_files, epoch_num, 1,

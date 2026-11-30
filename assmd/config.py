@@ -29,6 +29,10 @@ class SlurmConfig(BaseModel):
     # quota = tmp, wiped after the job) and their outputs are copied back to the run folders at the end.
     # None = runs write to their run folders directly (original behaviour).
     local_ssd: Optional[str] = Field(default=None, pattern=r"^[1-9][0-9]*[MGT]$")
+    # slurm_node only, packed epochs only: CUDA_MPS_ACTIVE_THREAD_PERCENTAGE of every run (None = no cap). Keep it fixed
+    # for a campaign: pmemd sizes its kernels by the SMs it sees, so results (not only speed) depend on it, while they
+    # do not depend on how many runs share the GPU. 25 with 10 runs/GPU: ~1450 ns/day on an H100 (2026-11-30).
+    mps_thread_percentage: Optional[int] = Field(default=None, ge=1, le=100)
     qos: str
     cluster: Literal["eagle", "labbit"]
     account: str
