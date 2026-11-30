@@ -225,7 +225,11 @@ def extract_high_probability_indices(
         result[macrostate] = indices
         assigned.update(indices)
 
-    # Second pass (if needed): ensure each macrostate has at least one microstate
+    # Second pass (if needed): ensure each macrostate has at least one microstate.
+    # Intentional (user, 2026-11-26): every macrostate keeps a respawn candidate even when PCCA+ gives none of its
+    # microstates membership >= threshold. The candidate is then a boundary microstate (membership < threshold), the
+    # best one not yet assigned. It takes part in the draw under its crisp PCCA+ label (respawn_probabilities), which
+    # is this macrostate whenever it has the highest membership here (all 17 epochs checked on 2026-11-26).
     if ensure_assignment:
         for macrostate in range(n_macrostates):
             if len(result[macrostate]) == 0:
@@ -543,35 +547,47 @@ def build_msm(config, trajs, epoch_num):
     return msm, coarse_msm, num_micro, microstates
 
 
+def respawn_probabilities(coarse_msm, frames):
+    """Respawn probability of every core microstate (get_assigned_microstates).
+
+    frames: number of frames of every active-set microstate (the rows of the PCCA+ memberships).
+    Returns (core_idx, core_prob): indices into the active set, ascending, and probabilities summing to 1.
+    Every macrostate M (crisp PCCA+ assignment) that has core microstates gets probability proportional to
+    1 / (frames in M), split evenly over its core microstates (user's decision, 2026-11-26). The core set only chooses
+    which microstates represent a macrostate; it does not change the macrostate's share. (Until 2026-11-26 the core
+    probabilities were not renormalised and numpy gave the last core microstate the whole remainder.)"""
+    assignments = np.asarray(coarse_msm.assignments)
+    num_macro = coarse_msm.memberships.shape[1]
+    frames_per_macro = np.bincount(assignments, weights=frames, minlength=num_macro)
+    core_idx = np.asarray(get_assigned_microstates(coarse_msm.memberships)[0])
+    core_macro = assignments[core_idx]
+    core_per_macro = np.bincount(core_macro, minlength=num_macro)
+    core_prob = 1 / (frames_per_macro[core_macro] * core_per_macro[core_macro])
+    return core_idx, core_prob / core_prob.sum()
+
+
 def respawn_counts(config, msm, coarse_msm, num_micro, microstates):
     """Number of respawns of every microstate (array over all num_micro k-means labels) and, for the log, the macrostate
-    of every core microstate (-1 for the others).
-
-    A microstate's weight is 1 / (frames in its macrostate) divided by the number of microstates in that macrostate
-    (crisp PCCA+ assignment), so every macrostate gets weight 1 / its frame count. The num_seeds respawns are drawn
-    from the core set (see get_assigned_microstates)."""
+    of every core microstate (-1 for the others). The num_seeds respawns are one multinomial draw over the core set with
+    the probabilities of respawn_probabilities."""
     logger = logging.getLogger(__name__)
     active_set = msm.count_model.state_symbols
     assignments = coarse_msm.assignments
-    num_macro = coarse_msm.memberships.shape[1]
-    n_micro_per_macro = np.bincount(assignments, minlength=num_macro).astype(float)
     frames = np.bincount(microstates, minlength=num_micro).astype(float)[active_set]
-    frames_per_macro = np.bincount(assignments, weights=frames, minlength=num_macro)
-    with np.errstate(divide="ignore"):  # a macrostate without crisp microstates gets inf; no microstate uses it
-        p_i = 1 / frames_per_macro
-        p_i = p_i / n_micro_per_macro
-    logger.debug(f"final p_i for msm : {p_i}")
-    respawn_weights = p_i[assignments]
-
-    memberships = coarse_msm.memberships
-    logger.debug(f"memberships array: {np.shape(memberships)}")
+    logger.debug(f"memberships array: {np.shape(coarse_msm.memberships)}")
     logger.info(
         f"reducing active set with {len(active_set)} microstates to core set with threshold of 0.5"
     )
-    core_idx = get_assigned_microstates(memberships)[0]
+    core_idx, core_prob = respawn_probabilities(coarse_msm, frames)
     core_set = active_set[core_idx]
-    prob = respawn_weights / np.sum(respawn_weights)
-    core_prob = prob[core_idx]
+    num_macro = coarse_msm.memberships.shape[1]
+    frames_per_macro = np.bincount(assignments, weights=frames, minlength=num_macro)
+    for m in range(num_macro):
+        in_m = assignments[core_idx] == m
+        logger.info(
+            f"macrostate {m}: {int(frames_per_macro[m])} frames, {int(np.sum(assignments == m))} microstates "
+            f"({int(in_m.sum())} core), respawn probability {core_prob[in_m].sum():.4f}"
+        )
 
     gen = np.random.default_rng(seed=config.general.os_enthropy_seed)
     spawncounts = gen.multinomial(config.general.num_seeds, core_prob)
