@@ -138,6 +138,12 @@ def mps_thread_percentage(config: conf.JobConfig):
     return getattr(config.slurm_node, "mps_thread_percentage", None) or None
 
 
+def exclude_parameters(slurm_config) -> dict:
+    """submitit parameter for SLURM --exclude from slurm_node / slurm_master.exclude (absent in older checkpoints)."""
+    nodes = getattr(slurm_config, "exclude", None)
+    return {"slurm_exclude": nodes} if nodes else {}
+
+
 def local_ssd_parameters(ssd) -> dict:
     """submitit parameters for eagle's managed node-local SSD: #SBATCH --constraint=local_ssd and --tmp=<ssd>.
     The prolog then creates /mnt/local/job_<SLURM_JOB_ID>_scratch, which sim_api.launch_bundle uses."""
@@ -162,6 +168,7 @@ def node_executor(config: conf.JobConfig, k: int = 1):
         slurm_array_parallelism=-(-max_conc // k) if max_conc else None,
         slurm_setup=node.setup_commands,
         **local_ssd_parameters(local_ssd(config) if k > 1 else None),
+        **exclude_parameters(node),
     )
     return executor
 
@@ -181,6 +188,7 @@ def processing_executor(config: conf.JobConfig):
         local_setup=master.setup_commands,
         slurm_account=master.account,
         slurm_setup=master.setup_commands,
+        **exclude_parameters(master),
     )
     return executor
 

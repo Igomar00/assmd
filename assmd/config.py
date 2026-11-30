@@ -33,6 +33,8 @@ class SlurmConfig(BaseModel):
     # for a campaign: pmemd sizes its kernels by the SMs it sees, so results (not only speed) depend on it, while they
     # do not depend on how many runs share the GPU. 25 with 10 runs/GPU: ~1450 ns/day on an H100 (2026-11-30).
     mps_thread_percentage: Optional[int] = Field(default=None, ge=1, le=100)
+    # nodes these jobs must not use, comma-separated (SLURM --exclude), e.g. a node with a broken file system mount
+    exclude: Optional[str] = None
     qos: str
     cluster: Literal["eagle", "labbit"]
     account: str

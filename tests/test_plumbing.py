@@ -442,6 +442,45 @@ def test_cli_rejects_bad_cap_and_time():
         assert r.returncode == 2 and "must be" in r.stderr, (args, r.stderr[-300:])
 
 
+def test_exclude_reaches_sbatch_scripts():
+    # spec: slurm_node / slurm_master.exclude become '#SBATCH --exclude=...' of the simulation and processing jobs
+    import submitit
+    node = dict(partition="p", time=10, output="o", name="n", qos="q", cluster="eagle", account="a")
+    with TmpDir() as d:
+        cfg = SimpleNamespace(slurm_log_dir=d, general=SimpleNamespace(max_concurent=50),
+                              slurm_node=conf.SlurmConfig(**node, exclude="e2410,gpu13", runs_per_gpu=10),
+                              slurm_master=conf.SlurmConfig(**node, exclude="e2410"))
+        saved = submitit.AutoExecutor.__init__
+        submitit.AutoExecutor.__init__ = lambda self, folder, cluster=None, **kw: saved(self, folder, cluster="slurm", **kw)
+        try:
+            texts = [ex._executor._make_submission_file_text("echo", "uid").splitlines()
+                     for ex in (sr.node_executor(cfg, 10), sr.processing_executor(cfg))]
+            cfg.slurm_node.exclude = cfg.slurm_master.exclude = None
+            plain = sr.node_executor(cfg, 10)._executor._make_submission_file_text("echo", "uid")
+        finally:
+            submitit.AutoExecutor.__init__ = saved
+    assert "#SBATCH --exclude=e2410,gpu13" in texts[0] and "#SBATCH --exclude=e2410" in texts[1], texts
+    assert "--exclude" not in plain
+
+
+def test_unreadable_registered_file_counts_as_changed():
+    if os.geteuid() == 0:
+        print("  (skipped: root ignores permissions)")
+        return
+    with TmpDir() as d:
+        sub = os.path.join(d, "sub")
+        os.makedirs(sub)
+        f = os.path.join(sub, "x.nc")
+        open(f, "w").close()
+        w = fs.AdaptiveWorkplace(d)
+        w.add_file(f, tags="x")
+        os.chmod(sub, 0)  # like the archive mount on e2410 (2026-11-30): stat raises PermissionError
+        try:
+            assert w.check_all_files() is True
+        finally:
+            os.chmod(sub, 0o755)
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

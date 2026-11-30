@@ -48,7 +48,7 @@ class FileBase:
         not compared: copies and moves between file systems change it without changing the file."""
         try:
             st = os.stat(self.abs_path)
-        except FileNotFoundError:
+        except OSError:  # gone, or unreadable (e.g. a broken mount on this node)
             return True
         return self.protected and st.st_size != self.size
 

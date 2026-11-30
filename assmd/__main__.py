@@ -20,6 +20,27 @@ from assmd import workspace as ws
 from assmd import checkpointer as chk
 
 
+def apply_overrides(args, job_def, logger):
+    """Command-line settings that override (and are then stored with) the configuration; applied before any job is
+    submitted, also before the processing job of a resumed postsim checkpoint."""
+    if args.runs_per_gpu is not None:
+        job_def.slurm_node.runs_per_gpu = args.runs_per_gpu
+    logger.info(f"Simulations per GPU job (runs_per_gpu): {sr.runs_per_gpu(job_def)}")
+    if args.local_ssd is not None:
+        job_def.slurm_node.local_ssd = None if args.local_ssd.lower() == "off" else args.local_ssd
+    logger.info(f"Node-local SSD for bundle jobs (local_ssd): {sr.local_ssd(job_def) or 'off'}")
+    if args.mps_thread_percentage is not None:
+        job_def.slurm_node.mps_thread_percentage = args.mps_thread_percentage or None
+    logger.info(f"MPS thread cap per run (mps_thread_percentage): {sr.mps_thread_percentage(job_def) or 'none'}")
+    if args.node_time is not None:
+        job_def.slurm_node.time = args.node_time
+    logger.info(f"Simulation job time limit (slurm_node.time): {job_def.slurm_node.time} min")
+    if args.exclude_nodes is not None:
+        job_def.slurm_node.exclude = job_def.slurm_master.exclude = args.exclude_nodes or None
+    logger.info(f"Excluded nodes (slurm_node / slurm_master.exclude): {getattr(job_def.slurm_node, 'exclude', None)} / "
+                f"{getattr(job_def.slurm_master, 'exclude', None)}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run adaptive molecular dynamics simulation with configuration file.",
@@ -82,6 +103,13 @@ def main():
         "Saved into all later checkpoints.",
     )
     parser.add_argument(
+        "--exclude-nodes",
+        type=str,
+        default=None,
+        help="Nodes no job of this campaign may use (SLURM --exclude, e.g. e2410,gpu13; '' to clear). Saved into all "
+        "later checkpoints.",
+    )
+    parser.add_argument(
         "--stop-after-epoch",
         type=int,
         default=None,
@@ -115,18 +143,21 @@ def main():
         conf_file = args.config
         job_def = conf.loadConfig(conf_file)
         logger.info(f"USING OS ENTROPY VALUE: {job_def.general.os_enthropy_seed}")
+        apply_overrides(args, job_def, logger)
 
         # normal operation
         init_executor = submit.AutoExecutor(folder=job_def.slurm_log_dir)
         init_executor.update_parameters(
-            timeout_min=10,
+            timeout_min=20,
             tasks_per_node=1,
-            mem_gb=8,
+            # the pre-flight check loads every seed; pytraj keeps ~0.33 GB per full-solvent LinB seed (measured)
+            mem_gb=8 + job_def.general.num_seeds // 2,
             nodes=1,
             slurm_partition=job_def.slurm_master.partition,
             slurm_job_name=job_def.slurm_master.name,
             cpus_per_task=2,
             slurm_account=job_def.slurm_master.account,
+            **sr.exclude_parameters(job_def.slurm_master),
         )
         init_job = init_executor.submit(ws.prepare_first_epoch, job_def)
         sleep(30)
@@ -168,20 +199,8 @@ def main():
         if args.stop_after_epoch is not None and args.stop_after_epoch < first_epoch:
             parser.error(f"--stop-after-epoch {args.stop_after_epoch}: {chk_file} continues with epoch {first_epoch}")
         logger.info(f"USING OS ENTROPY VALUE: {conf.campaign_entropy(chkpoint.config)}")
+        apply_overrides(args, chkpoint.config, logger)
         start_epoch, job_def, workspace = chk.resume_from_checkpoint(chkpoint, os.path.abspath(log_path))
-
-    if args.runs_per_gpu is not None:
-        job_def.slurm_node.runs_per_gpu = args.runs_per_gpu
-    logger.info(f"Simulations per GPU job (runs_per_gpu): {sr.runs_per_gpu(job_def)}")
-    if args.local_ssd is not None:
-        job_def.slurm_node.local_ssd = None if args.local_ssd.lower() == "off" else args.local_ssd
-    logger.info(f"Node-local SSD for bundle jobs (local_ssd): {sr.local_ssd(job_def) or 'off'}")
-    if args.mps_thread_percentage is not None:
-        job_def.slurm_node.mps_thread_percentage = args.mps_thread_percentage or None
-    logger.info(f"MPS thread cap per run (mps_thread_percentage): {sr.mps_thread_percentage(job_def) or 'none'}")
-    if args.node_time is not None:
-        job_def.slurm_node.time = args.node_time
-    logger.info(f"Simulation job time limit (slurm_node.time): {job_def.slurm_node.time} min")
 
     last_epoch = job_def.general.num_epoch
     if args.stop_after_epoch is not None:
