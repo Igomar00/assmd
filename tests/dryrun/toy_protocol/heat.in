@@ -1,0 +1,5 @@
+# dry-run heating (read only by the fake pmemd: nstlim // ntwx frames)
+&cntrl
+  imin = 0, irest = 0, ntx = 1,
+  nstlim = 100, dt = 0.002, ntpr = 10, ntwx = 10,
+/

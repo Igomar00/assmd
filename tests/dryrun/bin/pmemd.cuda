@@ -1,0 +1,89 @@
+#!/usr/bin/env -S python -I
+"""Fake pmemd.cuda for dry runs of the sampler (no GPU, no physics).
+
+Accepts the command lines sim_api builds (-O -i -p -c -o -r -x [-ref]) and writes the outputs pmemd would write:
+  -x  AMBER NetCDF trajectory with nstlim // ntwx frames (read from the -i file),
+  -r  AMBER restart (last frame, no velocities),
+  -o  log ending in '|  Total wall time:' (the sampler's completion marker).
+Motion: the U01 ligand hops between wells along x (overdamped Langevin in V(x) = A cos(2 pi x / L), relative to its
+input position, so respawns continue from where they were cut); every other atom gets independent Gaussian noise
+around its input position (protein dihedrals scatter, some across +-180 degrees).
+Deterministic: the random stream is seeded from the input coordinates and the stage, so equal inputs give equal outputs
+(old and new sampler code can then be compared run by run).
+
+Failure injection, env FAKE_PMEMD_FAILURES = "<substring>:<stage>:<mode>[;...]": in a run folder whose name contains
+<substring>, stage heating|equil|prod fails the FIRST time it runs there; mode 'fail' = exit 1 without outputs,
+'short' = exit 0 but the trajectory misses 3 frames (a silently truncated run). Attempts are counted in
+.fake_pmemd_attempts inside the run folder.
+"""
+import os
+import re
+import sys
+import zlib
+
+import numpy as np
+import pytraj as pt
+
+argv = sys.argv[1:]
+opts = {}
+i = 0
+while i < len(argv):
+    if argv[i] == "-O":
+        i += 1
+        continue
+    opts[argv[i]] = argv[i + 1]
+    i += 2
+
+mdin = opts["-i"]
+stage = os.path.basename(mdin).split(".")[0]  # sim_api runs heating.in, equil.in, prod.in
+with open(mdin) as f:
+    txt = f.read()
+nstlim = int(re.search(r"\bnstlim\s*=\s*(\d+)", txt).group(1))
+ntwx = int(re.search(r"\bntwx\s*=\s*(\d+)", txt).group(1))
+nframes = nstlim // ntwx
+
+mode = None
+counts_file = ".fake_pmemd_attempts"
+counts = {}
+if os.path.exists(counts_file):
+    with open(counts_file) as f:
+        counts = dict(line.split() for line in f if line.strip())
+counts[stage] = str(int(counts.get(stage, 0)) + 1)
+with open(counts_file, "w") as f:
+    f.writelines(f"{k} {v}\n" for k, v in counts.items())
+for rule in filter(None, os.environ.get("FAKE_PMEMD_FAILURES", "").split(";")):
+    sub, rstage, rmode = rule.split(":")
+    if sub in os.path.basename(os.getcwd()) and rstage == stage and counts[stage] == "1":
+        mode = rmode
+if mode == "fail":
+    print(f"fake pmemd: injected failure of {stage} in {os.getcwd()}", file=sys.stderr)
+    sys.exit(1)
+
+start = pt.load(opts["-c"], top=opts["-p"])
+xyz0 = np.array(start.xyz[0], dtype=float)
+with open(opts["-c"], "rb") as f:
+    seed = zlib.crc32(f.read() + stage.encode())
+rng = np.random.default_rng(seed)
+
+lig = start.top.select(":U01")
+A, L, D = 1.5, 3.0, 0.05  # well depth (kT), well spacing (A), diffusion per frame (A^2)
+x = 0.0
+frames = np.empty((nframes, start.n_atoms, 3))
+for k in range(nframes):
+    force = A * 2 * np.pi / L * np.sin(2 * np.pi * x / L)
+    x += D * force + np.sqrt(2 * D) * rng.normal()
+    fr = xyz0 + rng.normal(scale=0.25, size=xyz0.shape)
+    fr[lig] = xyz0[lig] + np.array([x, 0.0, 0.0]) + rng.normal(scale=0.1, size=(len(lig), 3))
+    frames[k] = fr
+if mode == "short":
+    frames = frames[:-3]
+
+traj = pt.Trajectory(xyz=frames, top=start.top)
+if start.unitcells is not None:
+    traj.unitcells = np.repeat(start.unitcells[:1], len(frames), axis=0)
+pt.write_traj(opts["-x"], traj, overwrite=True)
+pt.write_traj(opts["-r"], traj[-1:], format="restart", overwrite=True)
+os.replace(opts["-r"] + ".1", opts["-r"])  # pytraj appends the frame number to restart files
+with open(opts["-o"], "w") as f:
+    f.write(f"fake pmemd.cuda {' '.join(argv)}\n{stage}: {len(frames)} frames, seed {seed}\n")
+    f.write("|  Total wall time:           1    seconds     0.00 hours\n")

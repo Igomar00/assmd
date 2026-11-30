@@ -1,0 +1,5 @@
+# dry-run production: 2000 frames
+&cntrl
+  imin = 0, irest = 1, ntx = 5,
+  nstlim = 20000, dt = 0.002, ntpr = 10, ntwx = 10,
+/

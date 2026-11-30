@@ -1,0 +1,5 @@
+#!/bin/bash
+# Fake NVIDIA MPS control daemon for dry runs: '-d' starts nothing, every command read from stdin succeeds.
+[ "$1" == "-d" ] && exit 0
+cat > /dev/null
+exit 0
